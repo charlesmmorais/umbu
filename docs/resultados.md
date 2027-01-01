@@ -56,10 +56,10 @@ estragar um bloco inteiro no corte. As duas últimas linhas precisam falhar.
 
 | Motor | Mídia | Cortes | Casos com defeito | Defeitos |
 | --- | --- | ---: | ---: | --- |
-| umbu | disco | 92325 | 0 de 12226 | nenhum |
+| umbu | disco | 92324 | 0 de 12226 | nenhum |
 | umbu com senha | disco | 92323 | 0 de 12226 | nenhum |
-| umbu sabotado: sem sincronizar | disco | 11200 | 11086 de 11110 | Perda: 7739, NaoAbre: 3347 |
-| umbu | disco que mente | 3241 | 3178 de 3226 | Perda: 2317, NaoAbre: 861 |
+| umbu sabotado: sem sincronizar | disco | 11227 | 11083 de 11110 | Perda: 7891, NaoAbre: 3192 |
+| umbu | disco que mente | 3242 | 3164 de 3226 | Perda: 2413, NaoAbre: 751 |
 
 Além dos cortes, 40 mil arquivos foram adulterados de propósito, com as somas de conferência refeitas
 (`umbu/tests/seguranca.rs`). Nenhum derrubou nem prendeu o programa.

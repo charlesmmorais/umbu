@@ -23,6 +23,22 @@ WHERE s.config.ativo = true
 AS OF COMMIT 42;
 ```
 
+### Velocidade
+
+`python comparar.py`, pela interface Python, no Windows do GitHub Actions. Uma medição; varia de um computador para outro.
+
+| Carga | SQLite | Umbu 0.3 | Umbu 0.2 |
+| --- | ---: | ---: | ---: |
+| Inserir 50 mil linhas em uma transação | 128 ms | 296 ms | 592 ms |
+| 200 commits, um por vez | 3530 ms | 630 ms | 664 ms |
+| 2000 buscas pela chave | 51 ms | 26 ms | 28 ms |
+| 500 buscas pelo índice | 28 ms | 43 ms | 68 ms |
+| Somar a tabela inteira por grupo | 31 ms | 21 ms | 28 ms |
+| Arquivo com o histórico | 2,7 MB | 4,1 MB | 6,7 MB |
+| Arquivo compactado | 2,7 MB | 3,3 MB | não medido |
+
+A coluna 0.2 é de outra execução. Em Linux, o SQLite também é mais rápido nas buscas pela chave.
+
 ### O que difere do documento de visão
 
 - As consultas são interpretadas direto; o bytecode para o ESP32 ainda não existe.
