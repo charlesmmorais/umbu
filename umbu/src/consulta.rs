@@ -69,6 +69,8 @@ struct Etapa {
     esquerda: bool,
     /// Condições de `WHERE` que valem depois de um `LEFT JOIN`.
     depois: Vec<Expr>,
+    /// Colunas que a consulta usa; `None` é todas.
+    so: Option<Vec<bool>>,
 }
 
 pub struct Plano {
@@ -138,6 +140,33 @@ pub fn ler_vals(b: &[u8], n: usize) -> Res<Vec<Valor>> {
     Ok(v)
 }
 
+/// Monta a linha de uma tabela. Colunas fora de `so` ficam nulas, sem gastar tempo.
+fn abrir_linha(t: &Tabela, id: Valor, b: &[u8], so: Option<&[bool]>) -> Res<Arc<Linha>> {
+    let n = t.colunas.len();
+    let mut vals = match so {
+        None => ler_vals(b, n)?,
+        Some(so) => {
+            let (mut v, mut i) = (Vec::with_capacity(n), 0);
+            let ultima = so.iter().rposition(|s| *s).map_or(0, |u| u + 1);
+            while i < b.len() && v.len() < ultima {
+                if so[v.len()] {
+                    v.push(Valor::ler(b, &mut i)?);
+                } else {
+                    Valor::pular(b, &mut i)?;
+                    v.push(Valor::Nulo);
+                }
+            }
+            v.resize(n, Valor::Nulo);
+            v
+        }
+    };
+    // A chave já está na chave da árvore; nos arquivos novos ela não se repete aqui.
+    if let Some(i) = t.pk {
+        vals[i] = id.clone();
+    }
+    Ok(Arc::new(Linha { id, vals }))
+}
+
 // ---------- árvore de expressões ----------
 
 /// Aplica `f` a cada subexpressão direta.
@@ -188,6 +217,26 @@ fn refs(e: &Expr) -> HashSet<usize> {
     let mut s = HashSet::new();
     ir(&mut e.clone(), &mut s);
     s
+}
+
+/// Junta em `usadas` as colunas de cada fonte que a expressão lê; `None` é todas.
+fn colunas_de(e: &Expr, usadas: &mut Vec<Option<HashSet<usize>>>) {
+    fn ir(e: &mut Expr, u: &mut Vec<Option<HashSet<usize>>>) {
+        match e {
+            Expr::Ref(s, c, _) => {
+                if let Some(Some(x)) = u.get_mut(*s) {
+                    x.insert(*c);
+                }
+            }
+            Expr::Dependente(..) => u.iter_mut().for_each(|x| *x = None),
+            _ => {}
+        }
+        let _ = filhos(e, &mut |x| {
+            ir(x, u);
+            Ok(())
+        });
+    }
+    ir(&mut e.clone(), usadas)
 }
 
 // ---------- comparação ----------
@@ -461,7 +510,11 @@ impl<'a> Leitura<'a> {
 
     pub fn linha(&self, t: &Tabela, id: &Valor) -> Res<Option<Arc<Linha>>> {
         let b = self.m.ler(&self.raiz, &chave_linha(t.id, id))?;
-        b.map(|b| Ok(Arc::new(Linha { id: id.clone(), vals: ler_vals(&b, t.colunas.len())? }))).transpose()
+        b.map(|b| abrir_linha(t, id.clone(), &b, None)).transpose()
+    }
+    fn linha_so(&self, t: &Tabela, id: Valor, so: Option<&[bool]>) -> Res<Option<Arc<Linha>>> {
+        let b = self.m.ler(&self.raiz, &chave_linha(t.id, &id))?;
+        b.map(|b| abrir_linha(t, id, &b, so)).transpose()
     }
 
     /// Ajusta o valor ao tipo da chave; `None` se nenhuma linha pode ter essa chave.
@@ -710,7 +763,7 @@ impl<'a> Leitura<'a> {
                 None => (agora, vec![]),
             };
             let acesso = if salto.is_some() { Acesso::Tudo } else { self.acesso(&fontes[slot], slot, &filtros, &antes) };
-            etapas.push(Etapa { slot, salto, acesso, filtros, esquerda, depois });
+            etapas.push(Etapa { slot, salto, acesso, filtros, esquerda, depois, so: None });
         }
         Ok(Plano { fontes: Arc::new(fontes), etapas, gerais, reverso: false })
     }
@@ -981,10 +1034,11 @@ impl<'a> Leitura<'a> {
     ) -> Res<ControlFlow<()>> {
         let seguir = ControlFlow::Continue(());
         let avalia = |x: &Expr, env: &Env| calcular(x, env, c);
+        let so = e.so.as_deref();
         if let Acesso::Hash(dentro, fora, mapa) = &e.acesso {
             if mapa.borrow().is_none() {
                 let mut h: HashMap<Vec<u8>, Vec<Arc<Linha>>> = HashMap::new();
-                let _ = self.todas(f, None, None, false, &mut |l| {
+                let _ = self.todas(f, None, None, false, so, &mut |l| {
                     let mut so: Env = vec![None; env.len()];
                     so[e.slot] = Some(l.clone());
                     let v = calcular(dentro, &so, c)?;
@@ -1020,7 +1074,7 @@ impl<'a> Leitura<'a> {
                     ids.reverse();
                 }
                 for id in ids {
-                    if let Some(l) = self.linha(t, &id)? {
+                    if let Some(l) = self.linha_so(t, id, so)? {
                         if cada(env, l)?.is_break() {
                             return Ok(ControlFlow::Break(()));
                         }
@@ -1045,7 +1099,7 @@ impl<'a> Leitura<'a> {
                     ps = ps.iter().flat_map(|p| vs.iter().map(move |v| [&p[..], v].concat())).collect();
                 }
                 for p in ps {
-                    if self.por_indice(t, &p, depois(&p), &mut |l| cada(env, l))?.is_break() {
+                    if self.por_indice(t, &p, depois(&p), so, &mut |l| cada(env, l))?.is_break() {
                         return Ok(ControlFlow::Break(()));
                     }
                 }
@@ -1064,7 +1118,7 @@ impl<'a> Leitura<'a> {
                 // A chave do índice arredonda números; por isso as pontas entram e o filtro decide.
                 let de = a.unwrap_or_else(|| [&p[..], &[2]].concat());
                 let ate = b.map_or_else(|| depois(&p), |b| depois(&b));
-                self.por_indice(t, &de, ate, &mut |l| cada(env, l))
+                self.por_indice(t, &de, ate, so, &mut |l| cada(env, l))
             }
             (Fontes::Aresta(a), Acesso::Ponta(v, vai)) => {
                 let t = self.cat.tabela(if *vai { &a.de } else { &a.para })?;
@@ -1093,9 +1147,9 @@ impl<'a> Leitura<'a> {
                 // Limite de outro tipo (como 2.5 em chave INT): lê tudo e deixa o filtro decidir.
                 let conv = |v: Option<Valor>| v.and_then(|v| Self::como_id(t, v));
                 let (a, b) = (conv(a), conv(b));
-                self.todas(f, a, b, reverso, &mut |l| cada(env, l))
+                self.todas(f, a, b, reverso, so, &mut |l| cada(env, l))
             }
-            _ => self.todas(f, None, None, reverso, &mut |l| cada(env, l)),
+            _ => self.todas(f, None, None, reverso, so, &mut |l| cada(env, l)),
         }
     }
 
@@ -1104,12 +1158,13 @@ impl<'a> Leitura<'a> {
         t: &Tabela,
         de: &[u8],
         ate: Option<Vec<u8>>,
+        so: Option<&[bool]>,
         cada: &mut dyn FnMut(Arc<Linha>) -> Res<ControlFlow<()>>,
     ) -> Res<ControlFlow<()>> {
         let mut r = ControlFlow::Continue(());
         self.m.varrer::<Erro>(&self.raiz, de, ate.as_deref(), false, &mut |_, id| {
             let (id, _) = Valor::de_chave_id(id)?;
-            let l = self.linha(t, &id)?.ok_or_else(|| Erro::Corrompido(format!("índice de {}", t.nome)))?;
+            let l = self.linha_so(t, id, so)?.ok_or_else(|| Erro::Corrompido(format!("índice de {}", t.nome)))?;
             r = cada(l)?;
             Ok(r.is_continue())
         })?;
@@ -1122,6 +1177,7 @@ impl<'a> Leitura<'a> {
         de: Option<Valor>,
         ate: Option<Valor>,
         reverso: bool,
+        so: Option<&[bool]>,
         cada: &mut dyn FnMut(Arc<Linha>) -> Res<ControlFlow<()>>,
     ) -> Res<ControlFlow<()>> {
         let mut r = ControlFlow::Continue(());
@@ -1143,7 +1199,7 @@ impl<'a> Leitura<'a> {
         self.m.varrer::<Erro>(&self.raiz, &a, b.as_deref(), reverso, &mut |k, x| {
             let l = match &f.origem {
                 Fontes::Aresta(a) => Self::linha_aresta(a, k, x)?,
-                Fontes::Tabela(t) => Arc::new(Linha { id: Valor::de_chave_id(&k[5..])?.0, vals: ler_vals(x, t.colunas.len())? }),
+                Fontes::Tabela(t) => abrir_linha(t, Valor::de_chave_id(&k[5..])?.0, x, so)?,
                 Fontes::Linhas(_) => unreachable!(),
             };
             r = cada(l)?;
@@ -1386,6 +1442,17 @@ impl<'a> Leitura<'a> {
         }
         if self.sonda {
             return Ok(Saida { colunas, metas, linhas: vec![] });
+        }
+        // Só monta as colunas usadas. Consulta interna pode usar qualquer uma.
+        let mut usadas: Vec<Option<HashSet<usize>>> = vec![Some(HashSet::new()); fontes.len()];
+        for e in itens.iter().chain(&grupo).chain(ordem.iter().map(|o| &o.0)).chain(&tendo).chain(&aggs) {
+            colunas_de(e, &mut usadas);
+        }
+        plano.etapas.iter().flat_map(|e| e.filtros.iter().chain(&e.depois)).for_each(|e| colunas_de(e, &mut usadas));
+        for e in &mut plano.etapas {
+            if let (Fontes::Tabela(t), Some(u)) = (&fontes[e.slot].origem, &usadas[e.slot]) {
+                e.so = Some((0..t.colunas.len()).map(|i| u.contains(&i)).collect());
+            }
         }
         let n = |e: &Option<Expr>, nome: &str| -> Res<Option<usize>> {
             let Some(e) = e else { return Ok(None) };

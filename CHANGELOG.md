@@ -1,5 +1,19 @@
 # Mudanças
 
+## 0.3.0
+
+**Velocidade e tamanho**
+
+- Carga em lote, busca e leitura mais rápidas. Os números estão no `README.md`.
+- Formato 3 do arquivo: começo comum das chaves gravado uma vez e números e textos curtos menores.
+- Comandos repetidos não são lidos de novo, e a consulta só monta as colunas que usa.
+
+**O que muda para quem usava a 0.2**
+
+- Bancos da 0.1 e da 0.2 abrem e continuam no formato deles. `COMPACT` passa um banco da 0.2 ao formato novo.
+  A compactação automática também. Um banco no formato 3 não abre em versões anteriores.
+- `executemany` com erro desfaz o lote inteiro, também dentro de uma transação.
+
 ## 0.2.0
 
 **Segurança**

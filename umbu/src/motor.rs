@@ -18,8 +18,9 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 pub type B = Arc<[u8]>;
 
 const BLOCO: u64 = 4096;
-/// A versão 1 é a do Umbu 0.1: sem criptografia. Ainda é lida e gravada.
-const VERSAO: u32 = 2;
+/// A versão 1 é a do Umbu 0.1, sem criptografia; a 2 é a do 0.2; a 3 grava nós e
+/// valores compactos. As antigas ainda são lidas e gravadas. Compactar leva da 2 à 3.
+const VERSAO: u32 = 3;
 /// Tamanho a partir do qual um nó é dividido.
 const NO_MAX: usize = 2048;
 /// Parte usada do cabeçalho de commit, antes da autenticação.
@@ -32,9 +33,118 @@ const CACHE: usize = 8192;
 /// Abaixo disto a compactação automática nunca acontece.
 const COMPACTAR_MIN: u64 = 64 << 20;
 
+/// Chaves e valores em um bloco só de memória, para copiar e ler o nó sem
+/// reservar memória a cada item.
+#[derive(Clone, Debug, Default)]
+pub struct Folha {
+    d: Vec<u8>,
+    /// Onde começa cada chave e onde ela termina e começa o valor.
+    itens: Vec<(u32, u32)>,
+}
+
+impl Folha {
+    fn len(&self) -> usize {
+        self.itens.len()
+    }
+    fn fim(&self, i: usize) -> usize {
+        self.itens.get(i + 1).map_or(self.d.len(), |x| x.0 as usize)
+    }
+    fn k(&self, i: usize) -> &[u8] {
+        &self.d[self.itens[i].0 as usize..self.itens[i].1 as usize]
+    }
+    fn v(&self, i: usize) -> &[u8] {
+        &self.d[self.itens[i].1 as usize..self.fim(i)]
+    }
+    fn tam(&self, i: usize) -> usize {
+        self.fim(i) - self.itens[i].0 as usize + 8
+    }
+    /// Quantas chaves são menores que `k`.
+    fn antes_de(&self, k: &[u8]) -> usize {
+        self.itens.partition_point(|(a, b)| &self.d[*a as usize..*b as usize] < k)
+    }
+    fn achar(&self, k: &[u8]) -> Result<usize, usize> {
+        let i = self.antes_de(k);
+        if i < self.len() && self.k(i) == k { Ok(i) } else { Err(i) }
+    }
+    fn andar(&mut self, de: usize, quanto: i64) {
+        for (a, b) in &mut self.itens[de..] {
+            *a = (*a as i64 + quanto) as u32;
+            *b = (*b as i64 + quanto) as u32;
+        }
+    }
+    fn tirar(&mut self, i: usize) {
+        let (a, b) = (self.itens[i].0 as usize, self.fim(i));
+        self.d.drain(a..b);
+        self.itens.remove(i);
+        self.andar(i, -((b - a) as i64));
+    }
+    fn por(&mut self, i: usize, k: &[u8], v: &[u8]) {
+        let a = self.itens.get(i).map_or(self.d.len(), |x| x.0 as usize);
+        let t = k.len() + v.len();
+        if a == self.d.len() {
+            self.d.extend_from_slice(k);
+            self.d.extend_from_slice(v);
+        } else {
+            // Abre espaço com uma cópia só; `splice` iria byte a byte.
+            let n = self.d.len();
+            self.d.resize(n + t, 0);
+            self.d.copy_within(a..n, a + t);
+            self.d[a..a + k.len()].copy_from_slice(k);
+            self.d[a + k.len()..a + t].copy_from_slice(v);
+        }
+        self.itens.insert(i, (a as u32, (a + k.len()) as u32));
+        self.andar(i + 1, t as i64);
+    }
+    fn cortar_em(&mut self, i: usize) -> Folha {
+        let a = self.itens[i].0;
+        let mut r = Folha { d: self.d.split_off(a as usize), itens: self.itens.split_off(i) };
+        r.andar(0, -(a as i64));
+        r
+    }
+    fn juntar(&mut self, o: &Folha) {
+        let (n, t) = (self.len(), self.d.len());
+        self.d.extend_from_slice(&o.d);
+        self.itens.extend_from_slice(&o.itens);
+        self.andar(n, t as i64);
+    }
+}
+
+/// Valor achado na árvore, ainda dentro do nó.
+pub struct Achado(Arc<No>, usize);
+impl std::ops::Deref for Achado {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        let No::Folha(f) = &*self.0 else { unreachable!() };
+        f.v(self.1)
+    }
+}
+
+fn por_num(mut n: u64, s: &mut Vec<u8>) {
+    while n >= 128 {
+        s.push(n as u8 | 128);
+        n >>= 7;
+    }
+    s.push(n as u8);
+}
+fn ler_num(b: &[u8], i: &mut usize) -> Option<u64> {
+    let mut n = 0u64;
+    for bits in (0..64).step_by(7) {
+        let x = *b.get(*i)?;
+        *i += 1;
+        n |= ((x & 127) as u64) << bits;
+        if x < 128 {
+            return Some(n);
+        }
+    }
+    None
+}
+fn comum(a: &[u8], b: &[u8]) -> usize {
+    a.iter().zip(b).take_while(|(x, y)| x == y).count()
+}
+
 #[derive(Clone, Debug)]
 pub enum No {
-    Folha(Vec<(B, B)>),
+    Folha(Folha),
     Ramo(Vec<(B, Filho)>),
 }
 
@@ -202,7 +312,7 @@ fn tam_item(k: &[u8], extra: usize) -> usize {
 impl No {
     fn tamanho(&self) -> usize {
         5 + match self {
-            No::Folha(v) => v.iter().map(|(k, x)| tam_item(k, x.len())).sum::<usize>(),
+            No::Folha(v) => v.d.len() + 8 * v.len(),
             No::Ramo(v) => v.iter().map(|(k, _)| tam_item(k, 8)).sum::<usize>(),
         }
     }
@@ -214,13 +324,13 @@ impl No {
     }
     fn primeira(&self) -> B {
         match self {
-            No::Folha(v) => v[0].0.clone(),
+            No::Folha(v) => v.k(0).into(),
             No::Ramo(v) => v[0].0.clone(),
         }
     }
     fn cortar_em(&mut self, i: usize) -> No {
         match self {
-            No::Folha(v) => No::Folha(v.split_off(i)),
+            No::Folha(v) => No::Folha(v.cortar_em(i)),
             No::Ramo(v) => No::Ramo(v.split_off(i)),
         }
     }
@@ -236,7 +346,7 @@ impl No {
             n - 1
         } else {
             let tam = |i: usize| match &self {
-                No::Folha(v) => tam_item(&v[i].0, v[i].1.len()),
+                No::Folha(v) => v.tam(i),
                 No::Ramo(v) => tam_item(&v[i].0, 8),
             };
             let (meta, mut soma, mut i) = (self.tamanho() / 2, 0, 0);
@@ -251,12 +361,90 @@ impl No {
         dir.dividir(false, saida);
     }
 
+    /// Formato da versão 3: o começo comum das chaves vai uma vez só, e os tamanhos
+    /// ocupam o mínimo.
+    fn escrever_curto(&self, s: &mut Vec<u8>) {
+        s.push(2 + matches!(self, No::Ramo(_)) as u8);
+        por_num(self.len() as u64, s);
+        let chave = |i: usize| match self {
+            No::Folha(v) => v.k(i),
+            No::Ramo(v) => &v[i].0,
+        };
+        // A primeira chave de um ramo pode estar fora de ordem; por isso compara todas.
+        let p = (1..self.len()).fold(if self.len() > 1 { chave(0).len() } else { 0 }, |p, i| p.min(comum(chave(0), chave(i))));
+        por_num(p as u64, s);
+        s.extend_from_slice(&chave(0)[..p]);
+        for i in 0..self.len() {
+            let k = &chave(i)[p..];
+            por_num(k.len() as u64, s);
+            match self {
+                No::Folha(v) => {
+                    por_num(v.v(i).len() as u64, s);
+                    s.extend_from_slice(k);
+                    s.extend_from_slice(v.v(i));
+                }
+                No::Ramo(v) => {
+                    let Filho::Disco(f) = v[i].1 else { unreachable!("filho ainda na memória") };
+                    s.extend_from_slice(k);
+                    por_num(f, s);
+                }
+            }
+        }
+    }
+
+    fn de_curto(b: &[u8]) -> Option<No> {
+        let (ramo, mut i) = (b[0] == 3, 1);
+        let num = |i: &mut usize| ler_num(b, i).and_then(|n| usize::try_from(n).ok());
+        let fatia = |i: &mut usize, n: usize| {
+            let r = b.get(*i..i.checked_add(n)?);
+            *i += n;
+            r
+        };
+        let (n, p) = (num(&mut i)?, num(&mut i)?);
+        let p = fatia(&mut i, p)?;
+        // Cada item ocupa ao menos um byte, e o começo comum de um nó de verdade é
+        // pequeno: um arquivo adulterado não pode fazer poucos bytes virarem gigabytes.
+        if n > b.len() || n.checked_mul(p.len())? > 1 << 20 || u32::try_from(b.len()).is_err() {
+            return None;
+        }
+        let (mut f, mut r) = (Folha::default(), vec![]);
+        if !ramo {
+            f.d.reserve(b.len() + n * p.len());
+            f.itens.reserve(n);
+        }
+        for _ in 0..n {
+            let kl = num(&mut i)?;
+            if ramo {
+                let k = fatia(&mut i, kl)?;
+                r.push(([p, k].concat().into(), Filho::Disco(ler_num(b, &mut i)?)));
+            } else {
+                let vl = num(&mut i)?;
+                let kv = fatia(&mut i, kl.checked_add(vl)?)?;
+                let a = f.d.len();
+                f.d.extend_from_slice(p);
+                f.d.extend_from_slice(kv);
+                f.itens.push((a as u32, (a + p.len() + kl) as u32));
+            }
+        }
+        Self::conferido(if ramo { No::Ramo(r) } else { No::Folha(f) }, i == b.len())
+    }
+
+    /// Só aceita nó com itens e em ordem. A primeira chave de um ramo não conta:
+    /// vale como "menos infinito".
+    fn conferido(no: No, inteiro: bool) -> Option<No> {
+        let crescente = match &no {
+            No::Folha(f) => (1..f.len()).all(|i| f.k(i - 1) < f.k(i)),
+            No::Ramo(r) => r.get(1..).unwrap_or(&[]).windows(2).all(|p| p[0].0 < p[1].0),
+        };
+        (no.len() > 0 && inteiro && crescente).then_some(no)
+    }
+
     fn escrever(&self, s: &mut Vec<u8>) {
         s.push(matches!(self, No::Ramo(_)) as u8);
         s.extend((self.len() as u32).to_le_bytes());
         match self {
             No::Folha(v) => {
-                for (k, x) in v {
+                for (k, x) in (0..v.len()).map(|i| (v.k(i), v.v(i))) {
                     s.extend((k.len() as u32).to_le_bytes());
                     s.extend((x.len() as u32).to_le_bytes());
                     s.extend_from_slice(k);
@@ -276,27 +464,28 @@ impl No {
     }
 
     fn de(b: &[u8]) -> Option<No> {
-        let ramo = *b.first()? == 1;
+        let ramo = match *b.first()? {
+            2 | 3 => return Self::de_curto(b),
+            t => t == 1,
+        };
+        u32::try_from(b.len()).ok()?;
         let n = u32::from_le_bytes(b.get(1..5)?.try_into().ok()?) as usize;
-        let (mut f, mut r, mut i) = (vec![], vec![], 5);
+        let (mut f, mut r, mut i) = (Folha::default(), vec![], 5);
         for _ in 0..n {
             let kl = u32::from_le_bytes(b.get(i..i + 4)?.try_into().ok()?) as usize;
             let vl = u32::from_le_bytes(b.get(i + 4..i + 8)?.try_into().ok()?) as usize;
             i += 8;
-            let k: B = b.get(i..i.checked_add(kl)?)?.into();
+            let k = b.get(i..i.checked_add(kl)?)?;
             i += kl;
             let v = b.get(i..i.checked_add(vl)?)?;
             i += vl;
             if ramo {
-                r.push((k, Filho::Disco(u64::from_le_bytes(v.try_into().ok()?))));
+                r.push((k.into(), Filho::Disco(u64::from_le_bytes(v.try_into().ok()?))));
             } else {
-                f.push((k, v.into()));
+                f.por(f.len(), k, v);
             }
         }
-        // A primeira chave de um ramo não conta: vale como "menos infinito".
-        let crescente = f.windows(2).all(|p| p[0].0 < p[1].0) && r.get(1..).unwrap_or(&[]).windows(2).all(|p| p[0].0 < p[1].0);
-        let no = if ramo { No::Ramo(r) } else { No::Folha(f) };
-        (n > 0 && i == b.len() && crescente).then_some(no)
+        Self::conferido(if ramo { No::Ramo(r) } else { No::Folha(f) }, i == b.len())
     }
 
     /// Se todas as chaves estão entre `lo` (inclusive) e `hi` (exclusive). Assim um
@@ -304,10 +493,10 @@ impl No {
     /// leitura crescer sem limite. A primeira chave de um ramo não conta: vale como
     /// "menos infinito".
     fn cabe_em(&self, (lo, hi): Faixa) -> bool {
-        let certo = |a: Option<&B>, b: Option<&B>| a.is_none_or(|a| &**a >= lo) && b.is_none_or(|b| hi.is_none_or(|h| &**b < h));
+        let certo = |a: Option<&[u8]>, b: Option<&[u8]>| a.is_none_or(|a| a >= lo) && b.is_none_or(|b| hi.is_none_or(|h| b < h));
         match self {
-            No::Folha(v) => certo(v.first().map(|x| &x.0), v.last().map(|x| &x.0)),
-            No::Ramo(v) => certo(v.get(1).map(|x| &x.0), v.get(1..).and_then(|v| v.last()).map(|x| &x.0)),
+            No::Folha(v) => certo(Some(v.k(0)), Some(v.k(v.len() - 1))),
+            No::Ramo(v) => certo(v.get(1).map(|x| &*x.0), v.get(1..).and_then(|v| v.last()).map(|x| &*x.0)),
         }
     }
 }
@@ -331,6 +520,8 @@ struct Escritor {
     /// Tamanho do cabeçalho de commit.
     cab: u64,
     id: u64,
+    /// Grava nós no formato da versão 3.
+    curto: bool,
     cofre: Option<Arc<Cofre>>,
     buf: Vec<u8>,
     /// Bytes do corpo já enviados para a mídia.
@@ -341,12 +532,12 @@ struct Escritor {
 impl Escritor {
     fn novo(m: &Motor, pos: u64) -> Self {
         let cofre = m.cofre.clone();
-        Self { pos, cab: m.cab.commit() as u64, id: m.cab.id, cofre, buf: vec![], enviados: 0, crc: crc32fast::Hasher::new() }
+        Self { pos, cab: m.cab.commit() as u64, id: m.cab.id, curto: m.curto(), cofre, buf: vec![], enviados: 0, crc: crc32fast::Hasher::new() }
     }
     fn no(&mut self, arm: &mut dyn Armazem, n: &No) -> Res<u64> {
         let p = self.pos + self.cab + self.enviados + self.buf.len() as u64;
         let mut d = vec![];
-        n.escrever(&mut d);
+        if self.curto { n.escrever_curto(&mut d) } else { n.escrever(&mut d) }
         if let Some(c) = &self.cofre {
             d = c.fechar(&contexto(self.id, p), &d)?;
         }
@@ -636,13 +827,19 @@ impl Motor {
         Ok(())
     }
 
-    pub fn ler(&self, raiz: &Raiz, k: &[u8]) -> Res<Option<B>> {
+    /// Se o arquivo aceita os nós e os valores compactos.
+    pub fn curto(&self) -> bool {
+        self.cab.versao > 2
+    }
+
+    pub fn ler(&self, raiz: &Raiz, k: &[u8]) -> Res<Option<Achado>> {
         let Some(f) = raiz else { return Ok(None) };
         let mut n = self.carregar(f)?;
         loop {
             n = match &*n {
                 No::Folha(v) => {
-                    return Ok(v.binary_search_by(|(c, _)| (**c).cmp(k)).ok().map(|i| v[i].1.clone()));
+                    let i = v.achar(k).ok();
+                    return Ok(i.map(|i| Achado(n.clone(), i)));
                 }
                 No::Ramo(v) => self.carregar(&v[qual(v, k)].1)?,
             };
@@ -657,7 +854,7 @@ impl Motor {
         de: &[u8],
         ate: Option<&[u8]>,
         reverso: bool,
-        f: &mut dyn FnMut(&B, &B) -> Result<bool, E>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, E>,
     ) -> Result<(), E> {
         if let Some(r) = raiz {
             self.varrer_no(r, de, ate, reverso, f, (&[], None), 0)?;
@@ -671,7 +868,7 @@ impl Motor {
         de: &[u8],
         ate: Option<&[u8]>,
         reverso: bool,
-        f: &mut dyn FnMut(&B, &B) -> Result<bool, E>,
+        f: &mut dyn FnMut(&[u8], &[u8]) -> Result<bool, E>,
         faixa: Faixa,
         nivel: u32,
     ) -> Result<bool, E> {
@@ -683,20 +880,12 @@ impl Motor {
         }
         match &*n {
             No::Folha(v) => {
-                let a = v.partition_point(|(k, _)| &**k < de);
-                let b = ate.map_or(v.len(), |x| v.partition_point(|(k, _)| &**k < x)).max(a);
-                let mut passo = |(k, x): &(B, B)| f(k, x);
-                if reverso {
-                    for i in v[a..b].iter().rev() {
-                        if !passo(i)? {
-                            return Ok(false);
-                        }
-                    }
-                } else {
-                    for i in &v[a..b] {
-                        if !passo(i)? {
-                            return Ok(false);
-                        }
+                let a = v.antes_de(de);
+                let b = ate.map_or(v.len(), |x| v.antes_de(x)).max(a);
+                for j in 0..b - a {
+                    let i = if reverso { b - 1 - j } else { a + j };
+                    if !f(v.k(i), v.v(i))? {
+                        return Ok(false);
                     }
                 }
             }
@@ -726,9 +915,14 @@ impl Motor {
 
     /// Em caso de erro, `raiz` fica inválida: quem chama volta para a cópia que tinha.
     pub fn inserir(&self, raiz: &mut Raiz, k: &[u8], v: &[u8]) -> Res<()> {
-        let (k, v): (B, B) = (k.into(), v.into());
+        // As posições dentro de um nó têm 32 bits.
+        if k.len() + v.len() > 1 << 30 {
+            return Err(Erro::Regra("o valor é grande demais; o limite é 1 GB".into()));
+        }
         let Some(r) = raiz.take() else {
-            *raiz = Some(Filho::Mem(Arc::new(No::Folha(vec![(k, v)]))));
+            let mut f = Folha::default();
+            f.por(0, k, v);
+            *raiz = Some(Filho::Mem(Arc::new(No::Folha(f))));
             return Ok(());
         };
         let mut partes = vec![];
@@ -741,21 +935,23 @@ impl Motor {
         Ok(())
     }
 
-    fn inserir_no(&self, mut no: No, k: B, v: B, saida: &mut Vec<(B, No)>, nivel: u32) -> Res<()> {
+    fn inserir_no(&self, mut no: No, k: &[u8], v: &[u8], saida: &mut Vec<(B, No)>, nivel: u32) -> Res<()> {
         let nivel = Self::nivel(nivel)?;
+        // `None`: o nó continua no limite, e a primeira chave de uma parte só não é usada.
         let fim = match &mut no {
-            No::Folha(itens) => match itens.binary_search_by(|(c, _)| c.cmp(&k)) {
-                Ok(i) => {
-                    itens[i].1 = v;
-                    false
-                }
-                Err(i) => {
-                    itens.insert(i, (k, v));
-                    i + 1 == itens.len()
-                }
-            },
+            No::Folha(f) => {
+                let (i, ja) = match f.achar(k) {
+                    Ok(i) => {
+                        f.tirar(i);
+                        (i, true)
+                    }
+                    Err(i) => (i, false),
+                };
+                f.por(i, k, v);
+                (f.d.len() + 8 * f.len() + 5 > NO_MAX).then_some(!ja && i + 1 == f.len())
+            }
             No::Ramo(itens) => {
-                let i = qual(itens, &k);
+                let i = qual(itens, k);
                 let filho = std::mem::replace(&mut itens[i].1, Filho::Disco(0));
                 let mut partes = vec![];
                 self.inserir_no(self.tomar(filho)?, k, v, &mut partes, nivel)?;
@@ -768,10 +964,13 @@ impl Motor {
                         itens.insert(i + j, (pk, f));
                     }
                 }
-                cresceu && i + 2 == itens.len()
+                cresceu.then_some(i + 2 == itens.len())
             }
         };
-        no.dividir(fim, saida);
+        match fim {
+            Some(no_fim) => no.dividir(no_fim, saida),
+            None => saida.push((B::default(), no)),
+        }
         Ok(())
     }
 
@@ -798,8 +997,10 @@ impl Motor {
         let nivel = Self::nivel(nivel)?;
         match no {
             No::Folha(mut v) => {
-                v.retain(|(c, _)| &**c != k);
-                Ok((!v.is_empty()).then_some(No::Folha(v)))
+                if let Ok(i) = v.achar(k) {
+                    v.tirar(i);
+                }
+                Ok((v.len() > 0).then_some(No::Folha(v)))
             }
             No::Ramo(mut v) => {
                 let i = qual(&v, k);
@@ -829,7 +1030,11 @@ impl Motor {
             return Ok(());
         }
         let n = match (&*a, &*b) {
-            (No::Folha(x), No::Folha(y)) => No::Folha(x.iter().chain(y).cloned().collect()),
+            (No::Folha(x), No::Folha(y)) => {
+                let mut z = x.clone();
+                z.juntar(y);
+                No::Folha(z)
+            }
             (No::Ramo(x), No::Ramo(y)) => {
                 let mut z = x.clone();
                 z.extend(y.iter().cloned());
@@ -1029,6 +1234,9 @@ impl Motor {
             }
             let inicio = if volta { 2 * BLOCO } else { self.fim };
             let mut e = Escritor::novo(self, inicio);
+            // A versão 1 tem outro cabeçalho de commit e fica como está.
+            let versao = if self.cab.versao == 2 { 3 } else { self.cab.versao };
+            e.curto = versao > 2;
             let p = match self.raiz() {
                 Some(f) => self.copiar(&f, &mut e, &self.arm, (&[], None), 0)?,
                 None => 0,
@@ -1036,7 +1244,7 @@ impl Motor {
             let ger = self.cab.geracao + 1;
             let (c, fim) = self.fechar_commit(e, ger, atual.numero, atual.horario, 0, p)?;
             let pos = c.pos;
-            self.gravar_cab(Cab { geracao: ger, inicio, dica: pos, compacto: fim - inicio, ..self.cab.clone() })?;
+            self.gravar_cab(Cab { geracao: ger, inicio, dica: pos, compacto: fim - inicio, versao, ..self.cab.clone() })?;
             (self.atual, self.fim) = (Some(c), fim);
             *self.cache.borrow_mut() = Default::default();
         }
@@ -1084,14 +1292,14 @@ impl Motor {
 
     /// Lê todos os nós e confere a ordem das chaves. Devolve quantas chaves há.
     pub fn verificar(&self) -> Res<u64> {
-        let (mut n, mut ant): (u64, Option<B>) = (0, None);
+        let (mut n, mut ant): (u64, Option<Vec<u8>>) = (0, None);
         // Lê do disco, não do que já estava na memória.
         *self.cache.borrow_mut() = Default::default();
         self.varrer::<Erro>(&self.raiz(), &[], None, false, &mut |k, _| {
-            if ant.as_ref().is_some_and(|a| a >= k) {
+            if ant.as_ref().is_some_and(|a| &a[..] >= k) {
                 return Err(Erro::Corrompido("chaves fora de ordem".into()));
             }
-            ant = Some(k.clone());
+            ant = Some(k.to_vec());
             n += 1;
             Ok(true)
         })?;

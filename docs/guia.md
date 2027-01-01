@@ -1,6 +1,6 @@
-# Guia do Umbu 0.2
+# Guia do Umbu 0.3
 
-Versão de teste. Use cópias dos seus dados, não o original. Bancos da 0.1 abrem na 0.2.
+Versão de teste. Use cópias dos seus dados, não o original. Bancos da 0.1 e da 0.2 abrem na 0.3.
 
 ## O que vem no pacote
 
@@ -8,12 +8,12 @@ Versão de teste. Use cópias dos seus dados, não o original. Bancos da 0.1 abr
 | --- | --- |
 | `umbu.exe` | Terminal: cria bancos, executa comandos, importa CSV |
 | `umbu.dll` e `umbu.h` | Usar o Umbu em C, C#, Delphi, Node e outras linguagens |
-| `umbu-0.2.0-py3-none-win_amd64.whl` | Instalar no Python com `pip` |
+| `umbu-0.3.0-py3-none-win_amd64.whl` | Instalar no Python com `pip` |
 | `umbu.py` | O mesmo módulo, para usar sem instalar |
 | `importar_sqlite.py` | Copiar um banco SQLite para o Umbu |
 | `comparar.py`, `testes.py` | Medir a velocidade e testar no seu computador |
 
-Funciona em Windows de 64 bits, sem instalar nada. Em Python, rode `pip install umbu-0.2.0-py3-none-win_amd64.whl`
+Funciona em Windows de 64 bits, sem instalar nada. Em Python, rode `pip install umbu-0.3.0-py3-none-win_amd64.whl`
 ou deixe `umbu.dll` e `umbu.py` na pasta do seu sistema.
 
 ## Terminal

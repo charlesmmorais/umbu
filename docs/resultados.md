@@ -49,7 +49,7 @@ cargo run --release --example repetir -- 0 10      # não abre
 cargo run --release --example repetir -- 1537 10   # não abre
 ```
 
-## Motor de arquivo do Umbu 0.2
+## Motor de arquivo do Umbu 0.3
 
 É o motor usado no computador. A mídia simulada guarda gravações em cache, grava fora de ordem e pode
 estragar um bloco inteiro no corte. As duas últimas linhas precisam falhar.

@@ -244,6 +244,43 @@ impl Valor {
 
     // ---------- linhas ----------
 
+    /// Como `gravar`, ocupando menos. Só para arquivos da versão 3 em diante.
+    pub fn gravar_curto(&self, s: &mut Vec<u8>) {
+        match self {
+            Valor::Int(i) if i8::try_from(*i).is_err() => {
+                if let Ok(p) = i16::try_from(*i) {
+                    s.push(9);
+                    s.extend(p.to_le_bytes());
+                } else if let Ok(p) = i32::try_from(*i) {
+                    s.push(10);
+                    s.extend(p.to_le_bytes());
+                } else {
+                    self.gravar(s);
+                }
+            }
+            Valor::Texto(t) if t.len() < 256 => {
+                s.extend([11, t.len() as u8]);
+                s.extend_from_slice(t.as_bytes());
+            }
+            v => v.gravar(s),
+        }
+    }
+    /// Passa por um valor sem montá-lo.
+    pub fn pular(b: &[u8], i: &mut usize) -> Res<()> {
+        let ruim = || Erro::Corrompido("valor de linha".into());
+        let n = match *b.get(*i).ok_or_else(ruim)? {
+            0..=2 => 0,
+            3 => 1,
+            4 | 5 => 8,
+            6..=8 => 4 + u32::from_le_bytes(b.get(*i + 1..*i + 5).ok_or_else(ruim)?.try_into().unwrap()) as usize,
+            9 => 2,
+            10 => 4,
+            11 => 1 + *b.get(*i + 1).ok_or_else(ruim)? as usize,
+            _ => return Err(ruim()),
+        };
+        *i += 1 + n;
+        if *i > b.len() { Err(ruim()) } else { Ok(()) }
+    }
     pub fn gravar(&self, s: &mut Vec<u8>) {
         let bytes = |t: u8, b: &[u8], s: &mut Vec<u8>| {
             s.push(t);
@@ -292,6 +329,13 @@ impl Valor {
                     6 => Valor::Texto(String::from_utf8(d.to_vec()).map_err(|_| ruim())?),
                     _ => Valor::Doc(serde_json::from_slice(d).map_err(|_| ruim())?),
                 }
+            }
+            9 => Valor::Int(i16::from_le_bytes(tomar(2).ok_or_else(ruim)?.try_into().unwrap()) as i64),
+            10 => Valor::Int(i32::from_le_bytes(tomar(4).ok_or_else(ruim)?.try_into().unwrap()) as i64),
+            11 => {
+                let n = tomar(1).ok_or_else(ruim)?[0];
+                let d = tomar(n as usize).ok_or_else(ruim)?;
+                Valor::Texto(std::str::from_utf8(d).map_err(|_| ruim())?.into())
             }
             _ => return Err(ruim()),
         })

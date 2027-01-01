@@ -40,8 +40,10 @@ def medir(nome, db, arquivo):
     marca("2000 buscas pela chave", lambda: [db.execute("SELECT nome FROM t WHERE id = ?", (i * 7 % N + 1,)).fetchone() for i in range(2000)])
     marca("500 buscas pelo índice", lambda: [db.execute("SELECT count(*), sum(valor) FROM t WHERE grupo = ?", (i,)).fetchone()[0] for i in range(500)])
     marca("somar a tabela inteira por grupo", lambda: len(db.execute("SELECT grupo, sum(valor) FROM t GROUP BY grupo").fetchall()))
+    tam = os.path.getsize(arquivo) / 1e6
+    db.execute("COMPACT" if nome == "Umbu" else "VACUUM")
     db.close()
-    return r, t, os.path.getsize(arquivo) / 1e6
+    return r, t, (tam, os.path.getsize(arquivo) / 1e6)
 
 
 with tempfile.TemporaryDirectory() as p:
@@ -54,4 +56,5 @@ with tempfile.TemporaryDirectory() as p:
     print(f"{'':42}{'SQLite':>10}{'Umbu':>10}")
     for k in ts:
         print(f"{k:42}{ts[k] * 1000:8.0f}ms{tu[k] * 1000:8.0f}ms")
-    print(f"{'tamanho do arquivo':42}{ms:8.1f}MB{mu:8.1f}MB")
+    print(f"{'arquivo (no Umbu, com o histórico)':42}{ms[0]:8.1f}MB{mu[0]:8.1f}MB")
+    print(f"{'arquivo compactado, sem histórico':42}{ms[1]:8.1f}MB{mu[1]:8.1f}MB")

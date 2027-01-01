@@ -280,3 +280,16 @@ fn arquivo_trava_e_reabre() {
     assert_eq!(std::fs::read_to_string(&p).unwrap(), "isto é um arquivo qualquer, não um banco");
     std::fs::remove_file(&p).unwrap();
 }
+
+/// A numeração automática continua do maior número, com ou sem linhas numeradas no meio.
+#[test]
+fn numeracao_no_lote() {
+    let mut b = Banco::em_memoria().unwrap();
+    b.script("CREATE TABLE t (id INT PRIMARY KEY, x TEXT UNIQUE); CREATE TABLE s (x TEXT)").unwrap();
+    b.script("INSERT INTO t VALUES (NULL, 'a'), (10, 'b'), (NULL, 'c'), (5, 'd'), (NULL, 'e'), (-3, 'f'), (NULL, 'g')").unwrap();
+    assert_eq!(q(&mut b, "SELECT id FROM t"), "-3/1/5/10/11/12/13");
+    b.script("INSERT OR IGNORE INTO t (x) VALUES ('a'), ('h'), ('a'), ('i')").unwrap();
+    assert_eq!(q(&mut b, "SELECT id FROM t WHERE x IN ('h', 'i')"), "14/15");
+    b.script("INSERT INTO s VALUES ('1'), ('2'), ('3')").unwrap();
+    assert_eq!(q(&mut b, "SELECT count(*) FROM s"), "3");
+}

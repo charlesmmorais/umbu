@@ -54,13 +54,32 @@ fn params_json(j: Json) -> Res<Params> {
     Ok(p)
 }
 
-fn sucesso(r: Resultado) -> Json {
-    json!({
-        "colunas": r.colunas,
-        "linhas": r.linhas.iter().map(|l| l.iter().map(Valor::para_json).collect::<Vec<_>>()).collect::<Vec<_>>(),
-        "afetadas": r.afetadas,
-        "ultimo_id": r.ultimo_id.map(|v| v.para_json()),
-    })
+/// Escreve a resposta direto no texto, sem montar antes uma árvore JSON.
+fn sucesso(r: Resultado) -> String {
+    let mut b = b"{\"colunas\":".to_vec();
+    let json = |b: &mut Vec<u8>, v: &dyn Fn(&mut Vec<u8>) -> serde_json::Result<()>| v(b).expect("texto em memória");
+    json(&mut b, &|b| serde_json::to_writer(b, &r.colunas));
+    let valor = |b: &mut Vec<u8>, v: &Valor| match v {
+        Valor::Int(i) => json(b, &|b| serde_json::to_writer(b, i)),
+        Valor::Texto(t) => json(b, &|b| serde_json::to_writer(b, t)),
+        Valor::Doc(j) => json(b, &|b| serde_json::to_writer(b, j)),
+        v => json(b, &|b| serde_json::to_writer(b, &v.para_json())),
+    };
+    b.extend(b",\"linhas\":[");
+    for (i, l) in r.linhas.iter().enumerate() {
+        b.extend(if i == 0 { &b"["[..] } else { b",[" });
+        for (j, v) in l.iter().enumerate() {
+            if j > 0 {
+                b.push(b',');
+            }
+            valor(&mut b, v);
+        }
+        b.push(b']');
+    }
+    b.extend(format!("],\"afetadas\":{},\"ultimo_id\":", r.afetadas).bytes());
+    valor(&mut b, r.ultimo_id.as_ref().unwrap_or(&Valor::Nulo));
+    b.push(b'}');
+    String::from_utf8(b).expect("JSON é UTF-8")
 }
 
 fn falha(e: Erro) -> Json {
@@ -76,9 +95,9 @@ fn falha(e: Erro) -> Json {
     json!({"erro": e.to_string(), "tipo": tipo})
 }
 
-fn proteger(f: impl FnOnce() -> Res<Json>) -> *mut c_char {
+fn proteger(f: impl FnOnce() -> Res<String>) -> *mut c_char {
     let r = catch_unwind(AssertUnwindSafe(f));
-    texto(r.unwrap_or_else(|_| Err(Erro::Midia("erro interno; feche e abra o banco de novo".into()))).unwrap_or_else(falha).to_string())
+    texto(r.unwrap_or_else(|_| Err(Erro::Midia("erro interno; feche e abra o banco de novo".into()))).unwrap_or_else(|e| falha(e).to_string()))
 }
 
 fn opcoes_de(t: &str) -> Res<Opcoes> {
@@ -155,7 +174,7 @@ pub unsafe extern "C" fn umbu_executar(c: *mut Conexao, sql: *const c_char, para
 }
 
 /// Executa o mesmo comando para cada item de `lista`, uma lista JSON de
-/// parâmetros. Fora de uma transação, ou valem todos ou nenhum.
+/// parâmetros. Ou valem todos ou nenhum.
 ///
 /// # Safety
 /// As mesmas regras de `umbu_executar`.

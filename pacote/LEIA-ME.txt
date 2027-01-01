@@ -1,4 +1,4 @@
-UMBU 0.2 - versão de teste para Windows de 64 bits
+UMBU 0.3 - versão de teste para Windows de 64 bits
 
 1. Extraia a pasta inteira.
 2. Abra um terminal nela e rode:
@@ -8,7 +8,7 @@ UMBU 0.2 - versão de teste para Windows de 64 bits
 
 3. Em Python (64 bits):
 
-     pip install umbu-0.2.0-py3-none-win_amd64.whl
+     pip install umbu-0.3.0-py3-none-win_amd64.whl
      python exemplo.py
      python importar_sqlite.py seu_sistema.db copia.umbu
 

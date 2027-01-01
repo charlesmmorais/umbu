@@ -22,7 +22,6 @@ variável de ambiente UMBU_DLL.
 import ctypes
 import datetime
 import json
-import math
 import os
 import re
 import sys
@@ -109,21 +108,28 @@ def _resposta(ponteiro):
         bruto = ctypes.string_at(ponteiro)
     finally:
         _dll.umbu_liberar(ponteiro)
-    r = json.loads(bruto)
+    r = _ler_json(bruto.decode())
     if "erro" in r:
         raise _TIPOS.get(r["tipo"], OperationalError)(r["erro"])
+    if b'"$blob"' in bruto:
+        r["linhas"] = [[_de(v) for v in l] for l in r["linhas"]]
     return r
 
 
+_ler_json = json.JSONDecoder().decode
+_escrever_json = json.JSONEncoder(ensure_ascii=False, allow_nan=False, separators=(",", ":")).encode
+
+
 def _para(v):
+    t = type(v)
+    if t is str or t is float or v is None or (t is int and -(2**63) <= v < 2**63):
+        return v
     if isinstance(v, (bytes, bytearray, memoryview)):
         return {"$blob": bytes(v).hex()}
     if isinstance(v, datetime.datetime):
         return v.isoformat(" ")
     if isinstance(v, (datetime.date, datetime.time)):
         return v.isoformat()
-    if isinstance(v, float) and not math.isfinite(v):
-        raise ProgrammingError("infinito e NaN não podem ser gravados")
     if isinstance(v, int) and not -(2**63) <= v < 2**63:
         raise ProgrammingError("o número não cabe em INT (64 bits)")
     if v is None or isinstance(v, (bool, int, float, str, dict, list)):
@@ -190,15 +196,21 @@ class Cursor:
     def execute(self, sql, parametros=()):
         r = self.connection._executar(sql, parametros)
         cols = r["colunas"]
-        self.description = tuple((c, None, None, None, None, None, None) for c in cols) or None
-        indice = {}
-        for i, c in enumerate(cols):
-            indice.setdefault(c.lower(), i)
-        self._nomes = (tuple(cols), indice)
+        cols = tuple(cols)
+        guardado = self.connection._cabecalhos.get(cols)
+        if guardado is None:
+            indice = {}
+            for i, c in enumerate(cols):
+                indice.setdefault(c.lower(), i)
+            if len(self.connection._cabecalhos) > 200:
+                self.connection._cabecalhos.clear()
+            guardado = self.connection._cabecalhos[cols] = (
+                tuple((c, None, None, None, None, None, None) for c in cols) or None, (cols, indice))
+        self.description, self._nomes = guardado
         self.rowcount = -1 if cols else r["afetadas"]
         if r["ultimo_id"] is not None:
             self.lastrowid = r["ultimo_id"]
-        linhas = (tuple(_de(v) for v in l) for l in r["linhas"])
+        linhas = map(tuple, r["linhas"])
         f = self.row_factory
         self._linhas = (f(self, l) for l in linhas) if f else linhas
         return self
@@ -239,6 +251,7 @@ class Connection:
     def __init__(self, caminho, timeout=5.0, *, password=None, read_only=False, query_timeout=None,
                  autocommit=False, isolation_level="DEFERRED"):
         self._p = None
+        self._cabecalhos = {}
         self._caminho = os.fspath(caminho)
         self._opcoes = {"senha": password, "so_leitura": bool(read_only), "espera_ms": int(timeout * 1000),
                         "limite_ms": None if query_timeout is None else int(query_timeout * 1000)}
@@ -272,9 +285,9 @@ class Connection:
     @staticmethod
     def _json(p):
         try:
-            return _texto(json.dumps(p, ensure_ascii=False, allow_nan=False))
+            return _escrever_json(p).encode("utf-8")  # o JSON já escapa o caractere nulo
         except (TypeError, ValueError) as e:
-            raise ProgrammingError(f"o documento tem um valor que não cabe em JSON: {e}") from e
+            raise ProgrammingError(f"valor que não pode ser gravado, como infinito, NaN ou um tipo sem JSON: {e}") from e
 
     def _comecar(self, sql):
         if self.isolation_level is not None and _MUDA.match(sql) and not self.in_transaction:

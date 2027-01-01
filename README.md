@@ -2,7 +2,7 @@
 
 Banco de dados embarcado com SQL, documentos e grafos em um só motor, do ESP32 ao desktop.
 
-**Situação:** versão 0.2, de teste, para computador. Tem senha, chaves estrangeiras e várias conexões, e roda
+**Situação:** versão 0.3, de teste, para computador. Tem senha, chaves estrangeiras e várias conexões, e roda
 programas Python feitos para o `sqlite3`. Não passou por auditoria de segurança. No ESP32 só há medições e simulação, sem versão utilizável.
 
 - [Guia de uso](docs/guia.md)

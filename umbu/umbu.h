@@ -1,4 +1,4 @@
-/* Umbu 0.2: interface em C. Textos em UTF-8. */
+/* Umbu 0.3: interface em C. Textos em UTF-8. */
 #ifndef UMBU_H
 #define UMBU_H
 #ifdef __cplusplus
@@ -20,7 +20,7 @@ umbu *umbu_abrir_com(const char *caminho, const char *opcoes, char **erro);
 char *umbu_executar(umbu *banco, const char *sql, const char *params);
 
 /* Executa o mesmo comando para cada item de uma lista JSON de parâmetros.
-   Fora de uma transação, ou valem todos ou nenhum. */
+   Ou valem todos ou nenhum. */
 char *umbu_executar_varios(umbu *banco, const char *sql, const char *lista);
 
 /* Executa vários comandos separados por ponto e vírgula. */

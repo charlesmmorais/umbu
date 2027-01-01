@@ -9,7 +9,7 @@ use crate::expr::{data, mudar, Env, Linha, Params};
 use crate::motor::{self, agora_ms, Motor, Raiz};
 use crate::sql::*;
 use crate::valor::{depois, Tipo, Valor};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, Weak};
@@ -94,6 +94,7 @@ pub struct Banco {
     espera: Duration,
     pub limite: Option<Duration>,
     parar: Arc<AtomicBool>,
+    lidos: HashMap<String, Arc<Cmd>>,
 }
 
 /// Senha da cópia de segurança.
@@ -255,6 +256,7 @@ impl Banco {
             espera: o.espera,
             limite: o.limite,
             parar: Default::default(),
+            lidos: HashMap::new(),
             n,
         }
     }
@@ -342,10 +344,26 @@ impl Banco {
 
     /// Executa um único comando.
     pub fn executar(&mut self, sql: &str, params: &Params) -> Res<Resultado> {
-        match Self::um_comando(sql)? {
-            Some(c) => self.comando(c, params),
-            None => Ok(Resultado::default()),
+        let Some(c) = self.lido(sql)? else { return Ok(Resultado::default()) };
+        match &*c {
+            Cmd::Consultar(q) => self.com_exec(false, |e| e.consultar(q, params)),
+            c => self.comando(c.clone(), params),
         }
+    }
+    /// O comando já lido. Guarda os últimos, porque programas repetem os mesmos.
+    fn lido(&mut self, sql: &str) -> Res<Option<Arc<Cmd>>> {
+        if let Some(c) = self.lidos.get(sql) {
+            return Ok(Some(c.clone()));
+        }
+        let Some(c) = Self::um_comando(sql)?.map(Arc::new) else { return Ok(None) };
+        if self.lidos.len() >= 128 {
+            self.lidos.clear();
+        }
+        // Comando enorme costuma vir com os valores colados, e não se repete.
+        if sql.len() < 4096 {
+            self.lidos.insert(sql.into(), c.clone());
+        }
+        Ok(Some(c))
     }
     fn um_comando(sql: &str) -> Res<Option<Cmd>> {
         let mut l = Leitor::novo(sql)?;
@@ -356,8 +374,8 @@ impl Banco {
         Ok(c)
     }
 
-    /// Executa o mesmo comando para cada conjunto de parâmetros. Fora de uma
-    /// transação, ou valem todos ou não vale nenhum.
+    /// Executa o mesmo comando para cada conjunto de parâmetros. Ou valem todos ou
+    /// não vale nenhum, também dentro de uma transação.
     pub fn executar_varios(&mut self, sql: &str, lista: &[Params]) -> Res<Resultado> {
         let Some(c) = Self::um_comando(sql)? else { return Ok(Resultado::default()) };
         if !grava(&c) || matches!(c, Cmd::Comecar(_) | Cmd::Compactar) {
@@ -368,28 +386,16 @@ impl Banco {
         }
         self.com_exec(true, |e| {
             let nossa = !e.s.em_tx;
+            let antes = (e.s.raiz.clone(), e.s.cat.clone());
             e.s.em_tx = true;
-            let mut t = Resultado::default();
-            let mut r = Ok(());
-            for p in lista {
-                match e.comando(c.clone(), p) {
-                    Ok(x) => {
-                        t.afetadas += x.afetadas;
-                        t.ultimo_id = x.ultimo_id.or(t.ultimo_id);
-                    }
-                    Err(x) => {
-                        r = Err(x);
-                        break;
-                    }
-                }
+            let r = e.lote(c, lista);
+            e.s.em_tx = !nossa;
+            match r {
+                Ok(_) if nossa => e.confirmar()?,
+                Ok(_) => {}
+                Err(_) => (e.s.raiz, e.s.cat) = antes,
             }
-            if nossa {
-                e.s.em_tx = false;
-                if r.is_ok() {
-                    e.confirmar()?;
-                }
-            }
-            r.map(|_| t)
+            r
         })
     }
 
@@ -482,15 +488,42 @@ impl Exec {
         Leitura::nova(&self.m, self.s.raiz.clone(), self.s.cat.clone(), params, agora_ms())
     }
 
+    fn lote(&mut self, c: Cmd, lista: &[Params]) -> Res<Resultado> {
+        // Um INSERT comum vira um comando só, com todas as linhas.
+        if let Cmd::Inserir { tabela, colunas, origem: Origem::Valores(v), conflito } = &c {
+            if !matches!(conflito, Conflito::Atualiza(..)) {
+                let mut linhas = Vec::with_capacity(lista.len() * v.len());
+                for p in lista {
+                    let l = self.leitura(p);
+                    for v in v {
+                        linhas.push(v.iter().map(|e| l.valor(e)).collect::<Res<Vec<_>>>()?);
+                    }
+                }
+                let r = self.inserir_linhas(tabela, colunas, linhas, conflito, &Params::default())?;
+                self.conferir()?;
+                return Ok(r);
+            }
+        }
+        let mut t = Resultado::default();
+        for p in lista {
+            let x = self.comando(c.clone(), p)?;
+            t.afetadas += x.afetadas;
+            t.ultimo_id = x.ultimo_id.or(t.ultimo_id);
+        }
+        Ok(t)
+    }
+
+    fn consultar(&mut self, q: &Select, params: &Params) -> Res<Resultado> {
+        if self.s.em_tx {
+            self.s.visto.get_or_insert(self.m.numero());
+        }
+        let r = self.leitura(params).consultar(q)?;
+        Ok(Resultado { colunas: r.colunas, linhas: r.linhas, ..Default::default() })
+    }
+
     fn comando(&mut self, c: Cmd, params: &Params) -> Res<Resultado> {
         match c {
-            Cmd::Consultar(q) => {
-                if self.s.em_tx {
-                    self.s.visto.get_or_insert(self.m.numero());
-                }
-                let r = self.leitura(params).consultar(&q)?;
-                Ok(Resultado { colunas: r.colunas, linhas: r.linhas, ..Default::default() })
-            }
+            Cmd::Consultar(q) => self.consultar(&q, params),
             Cmd::Explicar(c) => match *c {
                 Cmd::Consultar(q) => {
                     let r = self.leitura(params).explicar(&q)?;
@@ -610,6 +643,19 @@ impl Exec {
 
     // ---------- alterações ----------
 
+    /// Bytes dos valores de uma linha ou de uma aresta, no formato do arquivo.
+    fn bytes(&self, v: &[Valor], pk: Option<usize>) -> Vec<u8> {
+        if !self.m.curto() {
+            return bytes(v);
+        }
+        let mut b = Vec::with_capacity(16 * v.len());
+        for (i, v) in v.iter().enumerate() {
+            // A chave da linha já está na chave da árvore.
+            if Some(i) == pk { Valor::Nulo } else { v.clone() }.gravar_curto(&mut b);
+        }
+        b
+    }
+
     fn alterar(&mut self, c: Cmd, params: &Params) -> Res<Resultado> {
         let mut r = Resultado::default();
         match c {
@@ -671,7 +717,8 @@ impl Exec {
                     v.push(padrao.clone());
                     let v = self.validar(&nova, &l.id, v)?;
                     if !padrao.nulo() {
-                        self.por(&chave_linha(t.id, &l.id), &bytes(&v.vals))?;
+                        let b = self.bytes(&v.vals, nova.pk);
+                        self.por(&chave_linha(t.id, &l.id), &b)?;
                     }
                 }
             }
@@ -1124,14 +1171,26 @@ impl Exec {
     }
 
     fn inserir(&mut self, tabela: &str, colunas: Option<Vec<String>>, origem: Origem, conflito: Conflito, params: &Params) -> Res<Resultado> {
+        let (linhas, colunas) = {
+            let l = self.leitura(params);
+            match origem {
+                Origem::Valores(v) => (v.iter().map(|v| v.iter().map(|e| l.valor(e)).collect()).collect::<Res<Vec<Vec<_>>>>()?, colunas),
+                Origem::Consulta(q) => (l.consultar(&q)?.linhas, colunas),
+                Origem::Padrao => (vec![vec![]], Some(vec![])),
+            }
+        };
+        self.inserir_linhas(tabela, &colunas, linhas, &conflito, params)
+    }
+
+    fn inserir_linhas(&mut self, tabela: &str, colunas: &Option<Vec<String>>, linhas: Vec<Vec<Valor>>, conflito: &Conflito, params: &Params) -> Res<Resultado> {
         let mut r = Resultado::default();
         if self.s.cat.arestas.contains_key(&min(tabela)) {
             return regra(format!("{tabela} é uma aresta; use INSERT EDGE {tabela} FROM x TO y"));
         }
         let t = self.s.cat.tabela(tabela)?;
-        let pos = if origem == Origem::Padrao { vec![] } else { posicoes(&t.colunas, &colunas, &t.nome)? };
+        let pos = posicoes(&t.colunas, colunas, &t.nome)?;
         // Em ON CONFLICT (...) DO UPDATE: o índice que diz qual é a linha em conflito.
-        let alvo = match &conflito {
+        let alvo = match conflito {
             Conflito::Atualiza(cols, ..) => {
                 let g = Ligacao { colunas: vec![0; cols.len()], tabela: min(&t.nome), alvo: cols.clone(), apagar: Acao::Impede };
                 let Ok((_, _, i)) = self.alvo(&g) else { return Err(Erro::Sql("ON CONFLICT precisa das colunas de uma PRIMARY KEY ou UNIQUE".into())) };
@@ -1139,16 +1198,12 @@ impl Exec {
             }
             _ => None,
         };
-        let linhas = {
-            let l = self.leitura(params);
-            match origem {
-                Origem::Valores(v) => v.iter().map(|v| v.iter().map(|e| l.valor(e)).collect()).collect::<Res<Vec<Vec<_>>>>()?,
-                Origem::Consulta(q) => l.consultar(&q)?.linhas,
-                Origem::Padrao => vec![vec![]],
-            }
-        };
         let padroes = t.colunas.iter().map(|c| self.padrao(c, params)).collect::<Res<Vec<_>>>()?;
         let indices = self.indices(&t);
+        // Índice que não precisa conferir repetição fica para o fim: em ordem, entra mais rápido.
+        let (adiados, na_hora): (Vec<_>, Vec<_>) = indices.iter().cloned().partition(|i| !i.unico && *conflito == Conflito::Erro && linhas.len() > 1);
+        let mut chaves = vec![];
+        let mut ultimo: Option<i64> = None;
         for dados in linhas {
             if dados.len() != pos.len() {
                 return Err(Erro::Sql(format!("{} espera {} valores, mas recebeu {}", t.nome, pos.len(), dados.len())));
@@ -1157,6 +1212,7 @@ impl Exec {
             for (p, v) in pos.iter().zip(dados) {
                 vals[*p] = v;
             }
+            let dados_sem_chave = t.pk.is_none_or(|i| vals[i].nulo());
             let id = match t.pk {
                 Some(i) if !(vals[i].nulo() && t.colunas[i].tipo == Tipo::Int) => {
                     if vals[i].nulo() {
@@ -1164,14 +1220,17 @@ impl Exec {
                     }
                     ajustar(&t.colunas[i], &t.nome, vals[i].clone())?
                 }
-                _ => self.proximo_id(&t)?,
+                _ => match ultimo.and_then(|u| u.checked_add(1)) {
+                    Some(n) => Valor::Int(n),
+                    None => self.proximo_id(&t)?,
+                },
             };
             if let Some(i) = t.pk {
                 vals[i] = id.clone();
             }
             let nova = self.validar(&t, &id, vals)?;
             let ja = self.m.ler(&self.s.raiz, &chave_linha(t.id, &nova.id))?.is_some();
-            if let (Some(alvo), Conflito::Atualiza(_, mudancas, onde)) = (&alvo, &conflito) {
+            if let (Some(alvo), Conflito::Atualiza(_, mudancas, onde)) = (&alvo, conflito) {
                 let rival = match alvo {
                     Some(i) => self.rival(&t, i, &nova)?,
                     None => ja.then(|| nova.id.clone()),
@@ -1206,7 +1265,7 @@ impl Exec {
                 }
             }
             if !rivais.is_empty() {
-                if conflito == Conflito::Ignora {
+                if *conflito == Conflito::Ignora {
                     continue;
                 }
                 for id in rivais {
@@ -1221,13 +1280,33 @@ impl Exec {
                     }
                 }
             }
-            for i in &indices {
+            for i in &na_hora {
                 self.indexar(&t, i, &nova)?;
             }
-            self.por(&chave_linha(t.id, &nova.id), &bytes(&nova.vals))?;
+            for i in &adiados {
+                if Self::cabe(i, &nova)? {
+                    let mut id = vec![];
+                    nova.id.chave_id(&mut id);
+                    chaves.push((Self::chave_indice(i, &nova), id));
+                }
+            }
+            let b = self.bytes(&nova.vals, t.pk);
+            self.por(&chave_linha(t.id, &nova.id), &b)?;
             self.pende_filha(&t, &nova.id);
             r.afetadas += 1;
+            // Depois do maior número vem sempre o seguinte; não é preciso procurar de novo.
+            // Só quando nenhuma linha é ignorada ou apagada no caminho.
+            ultimo = match (&nova.id, ultimo) {
+                _ if *conflito != Conflito::Erro => None,
+                (Valor::Int(n), Some(u)) => Some(u.max(*n)),
+                (Valor::Int(n), None) if dados_sem_chave => Some(*n),
+                _ => None,
+            };
             r.ultimo_id = Some(nova.id.clone());
+        }
+        chaves.sort_unstable();
+        for (k, id) in &chaves {
+            self.por(k, id)?;
         }
         Ok(r)
     }
@@ -1366,7 +1445,7 @@ impl Exec {
             for (l, v) in prontas {
                 let Valor::Int(num) = l.id else { unreachable!() };
                 let v = v[2..].iter().zip(&a.colunas).map(|(v, c)| ajustar(c, nome, v.clone())).collect::<Res<Vec<_>>>()?;
-                self.por(&chave_aresta(a.id, true, &l.vals[0], &l.vals[1], num as u32), &bytes(&v))?;
+                self.por(&chave_aresta(a.id, true, &l.vals[0], &l.vals[1], num as u32), &self.bytes(&v, None))?;
             }
             return Ok(n);
         }
@@ -1414,7 +1493,8 @@ impl Exec {
             if l.id != nova.id && self.m.ler(&self.s.raiz, &k)?.is_some() {
                 return regra(format!("a chave {} já existe em {}", nova.id.texto(), t.nome));
             }
-            self.por(&k, &bytes(&nova.vals))?;
+            let b = self.bytes(&nova.vals, t.pk);
+            self.por(&k, &b)?;
         }
         for (i, l) in &mexer {
             self.indexar(t, i, l)?;
@@ -1465,7 +1545,7 @@ impl Exec {
             n = abrir_aresta(k)?.2 + 1;
             Ok(false)
         })?;
-        self.por(&chave_aresta(a.id, true, &de, &para, n), &bytes(&vals))?;
+        self.por(&chave_aresta(a.id, true, &de, &para, n), &self.bytes(&vals, None))?;
         self.por(&chave_aresta(a.id, false, &de, &para, n), &[])
     }
 

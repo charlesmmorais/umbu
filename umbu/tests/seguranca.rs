@@ -266,10 +266,15 @@ fn um(b: &mut Banco, q: &str) -> String {
 }
 
 #[test]
-fn banco_da_versao_0_1() {
-    let p = pasta("v1");
+fn bancos_das_versoes_anteriores() {
+    versao_velha("v1", include_bytes!("versao1.umbu"), 1);
+    versao_velha("v2", include_bytes!("versao2.umbu"), 3);
+}
+
+fn versao_velha(nome: &str, bytes: &[u8], depois: u8) {
+    let p = pasta(nome);
     let a = p.join("velho.umbu");
-    std::fs::write(&a, include_bytes!("versao1.umbu")).unwrap();
+    std::fs::write(&a, bytes).unwrap();
     {
         let mut b = Banco::abrir(&a).unwrap();
         b.verificar().unwrap();
@@ -281,6 +286,8 @@ fn banco_da_versao_0_1() {
     assert_eq!(um(&mut b, "SELECT count(*), max(x) FROM nova"), "2|2");
     assert!(matches!(Banco::abrir(p.join("com senha.umbu")), Err(Erro::Senha(_))));
     drop(b);
+    // Compactar leva o formato 2 ao 3.
+    assert_eq!(std::fs::read(&a).unwrap()[4], depois);
     std::fs::remove_dir_all(&p).unwrap();
 }
 
