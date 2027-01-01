@@ -4,7 +4,7 @@ use crate::midia::SemEnergia;
 use crate::motor::*;
 use std::io;
 use umbu::armazem::Armazem;
-use umbu::motor::Motor as Nucleo;
+use umbu::motor::{Motor as Nucleo, Opcoes};
 
 struct Adaptador {
     m: M,
@@ -73,11 +73,14 @@ impl Motor for Umbu {
 
 pub struct FabricaUmbu {
     pub sem_sync: bool,
+    pub com_senha: bool,
 }
 
 impl FabricaUmbu {
     fn novo(&self, m: &M) -> Result<Nucleo, Falha> {
-        let mut n = Nucleo::abrir(Box::new(Adaptador { m: m.clone(), sem_sync: self.sem_sync }))
+        // Custo mínimo na senha: aqui se testam os cortes, e o banco abre milhares de vezes.
+        let o = Opcoes { senha: self.com_senha.then(|| "s".into()), custo: Some((8, 1)), ..Default::default() };
+        let mut n = Nucleo::abrir_com(Box::new(Adaptador { m: m.clone(), sem_sync: self.sem_sync }), &o)
             .map_err(|e| traduzir(m, e))?;
         // Limite baixo, para a compactação acontecer várias vezes por caso.
         n.compactar_min = 80 * 1024;
@@ -87,7 +90,12 @@ impl FabricaUmbu {
 
 impl Fabrica for FabricaUmbu {
     fn nome(&self) -> String {
-        if self.sem_sync { "umbu sabotado: sem sincronizar" } else { "umbu" }.into()
+        match (self.sem_sync, self.com_senha) {
+            (true, _) => "umbu sabotado: sem sincronizar",
+            (_, true) => "umbu com senha",
+            _ => "umbu",
+        }
+        .into()
     }
     fn formatar(&self, m: &M) -> Result<(), Falha> {
         self.novo(m).map(|_| ())

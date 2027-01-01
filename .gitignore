@@ -1,1 +1,5 @@
 target/
+python/*.so
+python/*.dll
+__pycache__/
+*.whl

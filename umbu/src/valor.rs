@@ -81,6 +81,16 @@ impl Valor {
             (Tipo::Real, v @ Valor::Real(_)) => v,
             (Tipo::Real, Valor::Int(i)) if i.unsigned_abs() <= 1 << 53 => Valor::Real(i as f64),
             (Tipo::Texto, v @ Valor::Texto(_)) => v,
+            (Tipo::Texto, v @ (Valor::Int(_) | Valor::Real(_))) => Valor::Texto(v.texto()),
+            // Texto só vira número se for a escrita normal dele: '5' sim, '05' e '5 ' não.
+            (Tipo::Int, Valor::Texto(s)) => match s.parse::<i64>() {
+                Ok(i) if i.to_string() == s => Valor::Int(i),
+                _ => return Err(Valor::Texto(s)),
+            },
+            (Tipo::Real, Valor::Texto(s)) => match s.parse::<f64>() {
+                Ok(r) if r.is_finite() && !s.starts_with(['+', '.']) => Valor::Real(r),
+                _ => return Err(Valor::Texto(s)),
+            },
             (Tipo::Blob, v @ Valor::Blob(_)) => v,
             (Tipo::Doc, v @ Valor::Doc(_)) => v,
             (Tipo::Doc, Valor::Texto(s)) => match serde_json::from_str(&s) {
@@ -121,6 +131,26 @@ impl Valor {
             Valor::Texto(_) => 3,
             Valor::Blob(_) => 4,
             Valor::Doc(_) => 5,
+        }
+    }
+
+    /// Ajuste feito antes de comparar com uma coluna de número ou de texto, como no SQLite.
+    pub fn comparar_como(self, t: Tipo) -> Valor {
+        match (t, self) {
+            (Tipo::Int | Tipo::Real, Valor::Texto(s)) => match (s.trim().parse::<i64>(), s.trim().parse::<f64>()) {
+                (Ok(i), _) => Valor::Int(i),
+                (_, Ok(r)) if r.is_finite() => Valor::Real(r),
+                _ => Valor::Texto(s),
+            },
+            (Tipo::Texto, v @ (Valor::Int(_) | Valor::Real(_))) => Valor::Texto(v.texto()),
+            (_, v) => v,
+        }
+    }
+
+    pub fn sem_caixa(self) -> Valor {
+        match self {
+            Valor::Texto(t) => Valor::Texto(t.to_ascii_lowercase()),
+            v => v,
         }
     }
 
@@ -165,6 +195,14 @@ impl Valor {
     }
 
     /// Chave de linha. Inteiros usam todos os 64 bits, sem arredondar.
+    /// Chave para DISTINCT, UNION e GROUP BY: 1, 1.0 e TRUE são o mesmo valor.
+    pub fn chave_igual(&self, s: &mut Vec<u8>) {
+        match self {
+            Valor::Bool(b) => Valor::Int(*b as i64).chave_id(s),
+            Valor::Real(r) if r.fract() == 0.0 && (-P63..P63).contains(r) => Valor::Int(*r as i64).chave_id(s),
+            v => v.chave_id(s),
+        }
+    }
     pub fn chave_id(&self, s: &mut Vec<u8>) {
         match self {
             Valor::Int(i) => {

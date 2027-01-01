@@ -53,6 +53,21 @@ pub enum Expr {
     Objeto(Vec<(String, Expr)>),
     Lista(Vec<Expr>),
     Consulta(Box<Select>),
+    Existe(Box<Select>),
+    /// Consulta interna que depende da linha de fora, e as fontes que ela usa.
+    Dependente(Box<Select>, Uso, Vec<usize>),
+    /// Texto sem distinguir maiúsculas de A a Z (`COLLATE NOCASE`).
+    SemCaixa(Box<Expr>),
+    /// Ajusta o valor ao tipo da coluna com que ele é comparado.
+    Ajusta(Box<Expr>, Tipo),
+}
+
+/// Para que serve o resultado de uma consulta interna.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Uso {
+    Valor,
+    Existe,
+    Em(Box<Expr>, bool),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -79,7 +94,7 @@ pub struct Seta {
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum De {
-    Tabela { nome: String, apelido: Option<String>, esquerda: bool, on: Option<Expr> },
+    Tabela { nome: String, apelido: Option<String>, esquerda: bool, on: Option<Expr>, usando: Vec<String> },
     Consulta { q: Box<Select>, apelido: String, esquerda: bool, on: Option<Expr> },
     Caminho(Ponta, Vec<(Seta, Ponta)>),
 }
@@ -102,6 +117,8 @@ pub struct Select {
     pub limite: Option<Expr>,
     pub pula: Option<Expr>,
     pub as_of: Option<AsOf>,
+    /// Consultas ligadas por UNION; `true` em UNION ALL.
+    pub uniao: Vec<(bool, Select)>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -113,28 +130,60 @@ pub struct DefColuna {
     pub unico: bool,
     /// Texto da expressão em `DEFAULT`.
     pub padrao: Option<String>,
+    pub sem_caixa: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Acao {
+    Impede,
+    Cascata,
+    Anula,
+}
+
+/// Chave estrangeira. Sem `alvo`, aponta para a chave da outra tabela.
+#[derive(Clone, Debug, PartialEq)]
+pub struct DefLigacao {
+    pub colunas: Vec<String>,
+    pub tabela: String,
+    pub alvo: Vec<String>,
+    pub apagar: Acao,
+}
+
+#[derive(Clone, Debug, PartialEq, Default)]
+pub struct DefTabela {
+    pub nome: String,
+    pub se_nao: bool,
+    pub colunas: Vec<DefColuna>,
+    pub unicos: Vec<Vec<String>>,
+    pub chave: Vec<String>,
+    /// Texto de cada condição CHECK.
+    pub checks: Vec<String>,
+    pub ligacoes: Vec<DefLigacao>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
 pub enum Conflito {
     Erro,
     Troca,
     Ignora,
+    /// `ON CONFLICT (...) DO UPDATE SET ... WHERE ...`
+    Atualiza(Vec<String>, Vec<(Vec<Passo>, Expr)>, Option<Expr>),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Origem {
     Valores(Vec<Vec<Expr>>),
     Consulta(Box<Select>),
+    Padrao,
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Cmd {
-    CriarTabela { nome: String, se_nao: bool, colunas: Vec<DefColuna>, unicos: Vec<Vec<String>> },
-    CriarIndice { nome: String, tabela: String, se_nao: bool, unico: bool, campos: Vec<Vec<Passo>> },
+    CriarTabela(DefTabela),
+    CriarIndice { nome: String, tabela: String, se_nao: bool, unico: bool, campos: Vec<Vec<Passo>>, onde: Option<String> },
     CriarAresta { nome: String, se_nao: bool, de: String, para: String, colunas: Vec<DefColuna> },
     Remover { tipo: &'static str, nome: String, se_existe: bool },
-    NovaColuna { tabela: String, coluna: DefColuna },
+    NovaColuna { tabela: String, coluna: DefColuna, checks: Vec<String>, ligacoes: Vec<DefLigacao> },
     Inserir { tabela: String, colunas: Option<Vec<String>>, origem: Origem, conflito: Conflito },
     InserirAresta { aresta: String, de: Expr, para: Expr, colunas: Option<Vec<String>>, valores: Vec<Expr> },
     Atualizar { tabela: String, mudancas: Vec<(Vec<Passo>, Expr)>, onde: Option<Expr> },
@@ -142,12 +191,14 @@ pub enum Cmd {
     ApagarAresta { aresta: String, de: Expr, para: Expr },
     Consultar(Select),
     Explicar(Box<Cmd>),
-    Comecar,
+    /// `true` já reserva a vez de gravar.
+    Comecar(bool),
     Confirmar,
     Desfazer,
     Compactar,
     Verificar,
     AutoCompactar(bool),
+    Pragma(String, Option<String>),
 }
 
 // ---------- palavras ----------
@@ -276,19 +327,21 @@ pub struct Leitor<'a> {
     i: usize,
     params: usize,
     fundo: u32,
+    /// Consultas nomeadas em WITH.
+    nomeadas: Vec<(String, Select)>,
 }
 
 /// Não podem ser nome de tabela, coluna ou apelido sem aspas.
-const RESERVADAS: [&str; 48] = [
+const RESERVADAS: [&str; 51] = [
     "SELECT", "FROM", "WHERE", "GROUP", "HAVING", "ORDER", "LIMIT", "OFFSET", "AS", "ON", "JOIN", "LEFT", "INNER", "CROSS", "AND",
     "OR", "NOT", "NULL", "IS", "IN", "LIKE", "BETWEEN", "CASE", "WHEN", "THEN", "ELSE", "END", "INSERT", "UPDATE", "DELETE",
     "SET", "VALUES", "INTO", "CREATE", "DROP", "TABLE", "UNION", "DISTINCT", "TRUE", "FALSE", "PRIMARY", "DEFAULT", "UNIQUE",
-    "RIGHT", "FULL", "BY", "EXISTS", "USING",
+    "RIGHT", "FULL", "BY", "EXISTS", "USING", "COLLATE", "REFERENCES", "CONSTRAINT",
 ];
 
 impl<'a> Leitor<'a> {
     pub fn novo(fonte: &'a str) -> Res<Self> {
-        Ok(Self { fonte, t: palavras(fonte)?, i: 0, params: 0, fundo: 0 })
+        Ok(Self { fonte, t: palavras(fonte)?, i: 0, params: 0, fundo: 0, nomeadas: vec![] })
     }
 
     fn ver(&self) -> &T {
@@ -373,6 +426,8 @@ impl<'a> Leitor<'a> {
             return Ok(None);
         }
         self.params = 0;
+        self.fundo = 0;
+        self.nomeadas.clear();
         let c = self.cmd()?;
         if !self.se_s(";") && *self.ver() != T::Fim {
             return self.falha("não entendi o resto do comando");
@@ -381,10 +436,31 @@ impl<'a> Leitor<'a> {
     }
 
     fn cmd(&mut self) -> Res<Cmd> {
-        if Self::eh(self.ver(), "SELECT") {
+        if Self::eh(self.ver(), "SELECT") || Self::eh(self.ver(), "WITH") {
             return Ok(Cmd::Consultar(self.select()?));
         }
+        if self.se("PRAGMA") {
+            let n = self.nome()?.to_lowercase();
+            let valor = |s: &mut Self| match s.prox() {
+                T::Id(v, _) | T::Texto(v) => Ok(v),
+                T::Int(i) => Ok(i.to_string()),
+                _ => erro("valor inválido em PRAGMA"),
+            };
+            let v = if self.se_s("=") {
+                Some(valor(self)?)
+            } else if self.se_s("(") {
+                let v = valor(self)?;
+                self.exige_s(")")?;
+                Some(v)
+            } else {
+                None
+            };
+            return Ok(Cmd::Pragma(n, v));
+        }
         if self.se("EXPLAIN") {
+            if self.se("QUERY") {
+                self.exige("PLAN")?;
+            }
             return Ok(Cmd::Explicar(Box::new(self.cmd()?)));
         }
         if self.se("CREATE") {
@@ -407,7 +483,9 @@ impl<'a> Leitor<'a> {
             let tabela = self.nome()?;
             self.exige("ADD")?;
             self.se("COLUMN");
-            return Ok(Cmd::NovaColuna { tabela, coluna: self.def_coluna()? });
+            let mut d = DefTabela::default();
+            self.def_coluna(&mut d)?;
+            return Ok(Cmd::NovaColuna { tabela, coluna: d.colunas.remove(0), checks: d.checks, ligacoes: d.ligacoes });
         }
         if self.se("INSERT") || Self::eh(self.ver(), "REPLACE") {
             return self.inserir();
@@ -415,11 +493,7 @@ impl<'a> Leitor<'a> {
         if self.se("UPDATE") {
             let tabela = self.nome()?;
             self.exige("SET")?;
-            let mudancas = self.lista(|s| {
-                let c = s.caminho()?;
-                s.exige_s("=")?;
-                Ok((c, s.expr()?))
-            })?;
+            let mudancas = self.mudancas()?;
             return Ok(Cmd::Atualizar { tabela, mudancas, onde: self.onde()? });
         }
         let soltar = self.se("DETACH");
@@ -434,11 +508,12 @@ impl<'a> Leitor<'a> {
             self.exige("FROM")?;
             return Ok(Cmd::Apagar { tabela: self.nome()?, onde: self.onde()?, soltar });
         }
-        for (p, c) in [("BEGIN", Cmd::Comecar), ("COMMIT", Cmd::Confirmar), ("END", Cmd::Confirmar), ("ROLLBACK", Cmd::Desfazer)] {
+        for (p, c) in [("BEGIN", Cmd::Comecar(false)), ("COMMIT", Cmd::Confirmar), ("END", Cmd::Confirmar), ("ROLLBACK", Cmd::Desfazer)] {
             if self.se(p) {
-                let _ = self.se("IMMEDIATE") || self.se("EXCLUSIVE") || self.se("DEFERRED");
+                let ja = self.se("IMMEDIATE") || self.se("EXCLUSIVE");
+                self.se("DEFERRED");
                 self.se("TRANSACTION");
-                return Ok(c);
+                return Ok(if p == "BEGIN" { Cmd::Comecar(ja) } else { c });
             }
         }
         if self.se("COMPACT") || self.se("VACUUM") {
@@ -472,13 +547,11 @@ impl<'a> Leitor<'a> {
             let tabela = self.nome()?;
             let campos = self.entre_par(|s| {
                 let c = s.caminho()?;
-                s.se("ASC");
+                let _ = s.se("ASC") || s.se("DESC");
                 Ok(c)
             })?;
-            if Self::eh(self.ver(), "WHERE") {
-                return self.falha("índice parcial ainda não é aceito");
-            }
-            return Ok(Cmd::CriarIndice { nome, tabela, se_nao, unico, campos });
+            let onde = if self.se("WHERE") { Some(self.texto_de(|s| s.expr())?) } else { None };
+            return Ok(Cmd::CriarIndice { nome, tabela, se_nao, unico, campos, onde });
         }
         if unico {
             return self.falha("esperava INDEX");
@@ -491,8 +564,14 @@ impl<'a> Leitor<'a> {
             self.exige("TO")?;
             let para = self.nome()?;
             let tem = matches!(self.ver(), T::S("("));
-            let colunas = if tem { self.entre_par(|s| s.def_coluna())? } else { vec![] };
-            return Ok(Cmd::CriarAresta { nome, se_nao, de, para, colunas });
+            let mut d = DefTabela::default();
+            if tem {
+                self.entre_par(|s| s.def_coluna(&mut d))?;
+            }
+            if !d.checks.is_empty() || !d.ligacoes.is_empty() {
+                return self.falha("propriedade de aresta não aceita CHECK nem REFERENCES");
+            }
+            return Ok(Cmd::CriarAresta { nome, se_nao, de, para, colunas: d.colunas });
         }
         for p in ["VIEW", "TRIGGER", "TEMP", "TEMPORARY", "VIRTUAL"] {
             if Self::eh(self.ver(), p) {
@@ -502,7 +581,7 @@ impl<'a> Leitor<'a> {
         self.exige("TABLE")?;
         let se_nao = self.se_nao_existe()?;
         let nome = self.nome()?;
-        let (mut colunas, mut unicos, mut pk): (Vec<DefColuna>, _, _) = (vec![], vec![], None);
+        let mut d = DefTabela { nome, se_nao, ..Default::default() };
         self.exige_s("(")?;
         loop {
             if self.se("CONSTRAINT") {
@@ -510,42 +589,97 @@ impl<'a> Leitor<'a> {
             }
             if self.se("PRIMARY") {
                 self.exige("KEY")?;
-                pk = Some(self.entre_par(|s| s.nome())?);
+                d.chave = self.entre_par(|s| s.nome())?;
             } else if self.se("UNIQUE") {
-                unicos.push(self.entre_par(|s| s.nome())?);
-            } else if Self::eh(self.ver(), "FOREIGN") {
-                return self.falha("FOREIGN KEY ainda não é aceito; use CREATE EDGE para ligar tabelas");
-            } else if Self::eh(self.ver(), "CHECK") {
-                return self.falha("CHECK ainda não é aceito");
+                let c = self.entre_par(|s| s.nome())?;
+                d.unicos.push(c);
+            } else if self.se("FOREIGN") {
+                self.exige("KEY")?;
+                let c = self.entre_par(|s| s.nome())?;
+                self.exige("REFERENCES")?;
+                let l = self.ligacao(c)?;
+                d.ligacoes.push(l);
+            } else if Self::eh(self.ver(), "CHECK") && matches!(self.ver_em(1), T::S("(")) {
+                self.check(&mut d)?;
             } else {
-                colunas.push(self.def_coluna()?);
+                self.def_coluna(&mut d)?;
             }
             if !self.se_s(",") {
                 break;
             }
         }
         self.exige_s(")")?;
-        if let Some(c) = pk {
-            if let [um] = &c[..] {
-                match colunas.iter_mut().find(|d| d.nome.eq_ignore_ascii_case(um)) {
-                    Some(d) => d.pk = true,
-                    None => return erro(format!("coluna {um} não existe")),
-                }
-            } else {
-                // Chave composta: vira índice único com colunas obrigatórias.
-                for d in &mut colunas {
-                    d.nao_nulo |= c.iter().any(|n| n.eq_ignore_ascii_case(&d.nome));
-                }
-                unicos.push(c);
-            }
+        if self.se("WITHOUT") {
+            self.nome()?; // ROWID: aqui não muda nada
         }
-        Ok(Cmd::CriarTabela { nome, se_nao, colunas, unicos })
+        self.se("STRICT");
+        if let [um] = &d.chave[..] {
+            match d.colunas.iter_mut().find(|c| c.nome.eq_ignore_ascii_case(um)) {
+                Some(c) => c.pk = true,
+                None => return erro(format!("coluna {um} não existe")),
+            }
+            d.chave.clear();
+        }
+        Ok(Cmd::CriarTabela(d))
     }
 
-    fn def_coluna(&mut self) -> Res<DefColuna> {
+    /// Uma expressão sozinha, sem nada depois.
+    pub fn expr_inteira(&mut self) -> Res<Expr> {
+        let e = self.expr()?;
+        if *self.ver() != T::Fim { self.falha("não esperava") } else { Ok(e) }
+    }
+
+    /// Lê com `f` e devolve o texto original do trecho.
+    fn texto_de<X>(&mut self, f: impl FnOnce(&mut Self) -> Res<X>) -> Res<String> {
+        let a = self.t[self.i].1;
+        f(self)?;
+        Ok(self.fonte[a..self.t[self.i].1].trim().to_string())
+    }
+    fn check(&mut self, d: &mut DefTabela) -> Res<()> {
+        self.exige("CHECK")?;
+        self.exige_s("(")?;
+        d.checks.push(self.texto_de(|s| s.expr())?);
+        self.exige_s(")")
+    }
+    fn ligacao(&mut self, colunas: Vec<String>) -> Res<DefLigacao> {
+        let tabela = self.nome()?;
+        let alvo = if matches!(self.ver(), T::S("(")) { self.entre_par(|s| s.nome())? } else { vec![] };
+        let mut l = DefLigacao { colunas, tabela, alvo, apagar: Acao::Impede };
+        loop {
+            if self.se("ON") {
+                let apaga = self.se("DELETE");
+                if !apaga {
+                    self.exige("UPDATE")?;
+                }
+                let acao = if self.se("CASCADE") {
+                    Acao::Cascata
+                } else if self.se("RESTRICT") {
+                    Acao::Impede
+                } else if self.se("NO") {
+                    self.exige("ACTION")?;
+                    Acao::Impede
+                } else {
+                    self.exige("SET")?;
+                    self.exige("NULL")?;
+                    Acao::Anula
+                };
+                if apaga {
+                    l.apagar = acao;
+                } else if acao != Acao::Impede {
+                    return self.falha("ON UPDATE só aceita RESTRICT ou NO ACTION");
+                }
+            } else if self.se("DEFERRABLE") {
+                return self.falha("DEFERRABLE ainda não é aceito");
+            } else {
+                return Ok(l);
+            }
+        }
+    }
+
+    fn def_coluna(&mut self, t: &mut DefTabela) -> Res<()> {
         let nome = self.nome()?;
-        let T::Id(t, _) = self.ver().clone() else { return self.falha("esperava o tipo da coluna") };
-        let Some(tipo) = Tipo::de_nome(&t) else {
+        let T::Id(n, _) = self.ver().clone() else { return self.falha("esperava o tipo da coluna") };
+        let Some(tipo) = Tipo::de_nome(&n) else {
             return self.falha("tipo desconhecido; use INT, REAL, TEXT, BOOL, BLOB ou DOC");
         };
         self.i += 1;
@@ -559,8 +693,11 @@ impl<'a> Leitor<'a> {
                 }
             }
         }
-        let mut d = DefColuna { nome, tipo, pk: false, nao_nulo: false, unico: false, padrao: None };
+        let mut d = DefColuna { nome, tipo, pk: false, nao_nulo: false, unico: false, padrao: None, sem_caixa: false };
         loop {
+            if self.se("CONSTRAINT") {
+                self.nome()?;
+            }
             if self.se("PRIMARY") {
                 self.exige("KEY")?;
                 let _ = self.se("ASC") || self.se("DESC");
@@ -573,15 +710,27 @@ impl<'a> Leitor<'a> {
             } else if self.se("UNIQUE") {
                 d.unico = true;
             } else if self.se("DEFAULT") {
-                let a = self.t[self.i].1;
-                self.primario()?;
-                d.padrao = Some(self.fonte[a..self.t[self.i].1].trim().to_string());
-            } else if Self::eh(self.ver(), "REFERENCES") {
-                return self.falha("REFERENCES ainda não é aceito; use CREATE EDGE para ligar tabelas");
-            } else if Self::eh(self.ver(), "CHECK") || Self::eh(self.ver(), "COLLATE") || Self::eh(self.ver(), "GENERATED") {
-                return self.falha("esta restrição de coluna ainda não é aceita");
+                d.padrao = Some(self.texto_de(|s| s.sinal())?);
+            } else if self.se("REFERENCES") {
+                let l = self.ligacao(vec![d.nome.clone()])?;
+                t.ligacoes.push(l);
+            } else if Self::eh(self.ver(), "CHECK") {
+                self.check(t)?;
+            } else if self.se("COLLATE") {
+                let c = self.nome()?;
+                match c.to_uppercase().as_str() {
+                    "NOCASE" => d.sem_caixa = true,
+                    "BINARY" => {}
+                    _ => return self.falha("só COLLATE NOCASE é aceito"),
+                }
+                if d.sem_caixa && d.tipo != Tipo::Texto {
+                    return self.falha("COLLATE NOCASE só vale para TEXT");
+                }
+            } else if Self::eh(self.ver(), "GENERATED") || Self::eh(self.ver(), "AS") {
+                return self.falha("coluna calculada ainda não é aceita");
             } else {
-                return Ok(d);
+                t.colunas.push(d);
+                return Ok(());
             }
         }
     }
@@ -606,22 +755,46 @@ impl<'a> Leitor<'a> {
         }
         self.exige("INTO")?;
         let tabela = self.nome()?;
-        let tem = matches!(self.ver(), T::S("(")) && !Self::eh(self.ver_em(1), "SELECT");
+        let tem = matches!(self.ver(), T::S("("));
         let colunas = if tem { Some(self.entre_par(|s| s.nome())?) } else { None };
         let origem = if self.se("VALUES") {
             Origem::Valores(self.lista(|s| s.entre_par(|s| s.expr()))?)
-        } else if Self::eh(self.ver(), "SELECT") {
+        } else if Self::eh(self.ver(), "SELECT") || Self::eh(self.ver(), "WITH") {
             Origem::Consulta(Box::new(self.select()?))
+        } else if self.se("DEFAULT") {
+            self.exige("VALUES")?;
+            Origem::Padrao
         } else {
             return self.falha("esperava VALUES ou SELECT");
         };
-        if Self::eh(self.ver(), "ON") {
-            return self.falha("ON CONFLICT ainda não é aceito; use INSERT OR REPLACE ou INSERT OR IGNORE");
+        if self.se("ON") {
+            self.exige("CONFLICT")?;
+            let tem = matches!(self.ver(), T::S("("));
+            let alvo = if tem { self.entre_par(|s| s.nome())? } else { vec![] };
+            self.exige("DO")?;
+            conflito = if self.se("NOTHING") {
+                Conflito::Ignora
+            } else {
+                self.exige("UPDATE")?;
+                self.exige("SET")?;
+                if alvo.is_empty() {
+                    return self.falha("DO UPDATE precisa das colunas, como em ON CONFLICT (id)");
+                }
+                Conflito::Atualiza(alvo, self.mudancas()?, self.onde()?)
+            };
         }
         if Self::eh(self.ver(), "RETURNING") {
             return self.falha("RETURNING ainda não é aceito");
         }
         Ok(Cmd::Inserir { tabela, colunas, origem, conflito })
+    }
+
+    fn mudancas(&mut self) -> Res<Vec<(Vec<Passo>, Expr)>> {
+        self.lista(|s| {
+            let c = s.caminho()?;
+            s.exige_s("=")?;
+            Ok((c, s.expr()?))
+        })
     }
 
     fn onde(&mut self) -> Res<Option<Expr>> {
@@ -654,6 +827,58 @@ impl<'a> Leitor<'a> {
 
     pub fn select(&mut self) -> Res<Select> {
         self.descer()?;
+        let antes = self.nomeadas.len();
+        if self.se("WITH") {
+            if Self::eh(self.ver(), "RECURSIVE") {
+                return self.falha("WITH RECURSIVE ainda não é aceito; para árvores, use arestas");
+            }
+            loop {
+                let n = self.nome()?;
+                let cols = if matches!(self.ver(), T::S("(")) { self.entre_par(|s| s.nome())? } else { vec![] };
+                self.exige("AS")?;
+                self.exige_s("(")?;
+                let mut q = self.select()?;
+                self.exige_s(")")?;
+                if !cols.is_empty() {
+                    if q.itens.len() != cols.len() || q.itens.iter().any(|i| matches!(i, Item::Tudo(_))) {
+                        return self.falha("o número de colunas de WITH não confere");
+                    }
+                    for (i, c) in q.itens.iter_mut().zip(cols) {
+                        if let Item::Expr(_, a, _) = i {
+                            *a = Some(c);
+                        }
+                    }
+                }
+                self.nomeadas.push((n.to_lowercase(), q));
+                if !self.se_s(",") {
+                    break;
+                }
+            }
+        }
+        let mut q = self.nucleo()?;
+        while self.se("UNION") {
+            let tudo = self.se("ALL");
+            let o = self.nucleo()?;
+            q.uniao.push((tudo, o));
+        }
+        for p in ["INTERSECT", "EXCEPT"] {
+            if Self::eh(self.ver(), p) {
+                return self.falha(&format!("{p} ainda não é aceito"));
+            }
+        }
+        if !q.uniao.is_empty() {
+            // ORDER BY e LIMIT valem para o conjunto todo.
+            let de = De::Consulta { q: Box::new(q), apelido: "#uniao".into(), esquerda: false, on: None };
+            q = Select { itens: vec![Item::Tudo(None)], de: vec![de], ..Default::default() };
+        }
+        self.fim_select(&mut q)?;
+        self.nomeadas.truncate(antes);
+        self.fundo -= 1;
+        Ok(q)
+    }
+
+    /// De SELECT até HAVING.
+    fn nucleo(&mut self) -> Res<Select> {
         self.exige("SELECT")?;
         let mut q = Select { distinto: self.se("DISTINCT"), ..Default::default() };
         self.se("ALL");
@@ -672,11 +897,10 @@ impl<'a> Leitor<'a> {
         if self.se("HAVING") {
             q.tendo = Some(self.expr()?);
         }
-        for p in ["UNION", "INTERSECT", "EXCEPT"] {
-            if Self::eh(self.ver(), p) {
-                return self.falha(&format!("{p} ainda não é aceito"));
-            }
-        }
+        Ok(q)
+    }
+
+    fn fim_select(&mut self, q: &mut Select) -> Res<()> {
         if self.se("ORDER") {
             self.exige("BY")?;
             q.ordem = self.lista(|s| {
@@ -706,8 +930,7 @@ impl<'a> Leitor<'a> {
                 AsOf::Horario(self.primario()?)
             });
         }
-        self.fundo -= 1;
-        Ok(q)
+        Ok(())
     }
 
     fn item(&mut self) -> Res<Item> {
@@ -770,7 +993,7 @@ impl<'a> Leitor<'a> {
 
     fn fonte(&mut self, esquerda: bool, com_on: bool) -> Res<De> {
         if self.se_s("(") {
-            if Self::eh(self.ver(), "SELECT") {
+            if Self::eh(self.ver(), "SELECT") || Self::eh(self.ver(), "WITH") {
                 let q = Box::new(self.select()?);
                 self.exige_s(")")?;
                 let Some(apelido) = self.apelido()? else { return self.falha("a consulta entre parênteses precisa de um nome") };
@@ -785,8 +1008,13 @@ impl<'a> Leitor<'a> {
         }
         let nome = self.nome()?;
         let apelido = self.apelido()?;
-        let on = self.on(esquerda, com_on)?;
-        Ok(De::Tabela { nome, apelido, esquerda, on })
+        let nomeada = self.nomeadas.iter().rev().find(|(n, _)| *n == nome.to_lowercase()).map(|n| n.1.clone());
+        let usando = if com_on && nomeada.is_none() && self.se("USING") { self.entre_par(|s| s.nome())? } else { vec![] };
+        let on = self.on(esquerda && usando.is_empty(), com_on)?;
+        if let Some(q) = nomeada {
+            return Ok(De::Consulta { q: Box::new(q), apelido: apelido.unwrap_or(nome), esquerda, on });
+        }
+        Ok(De::Tabela { nome, apelido, esquerda, on, usando })
     }
     fn on(&mut self, esquerda: bool, pode: bool) -> Res<Option<Expr>> {
         if pode && self.se("ON") {
@@ -917,7 +1145,7 @@ impl<'a> Leitor<'a> {
                         a = Expr::Entre(Box::new(a), Box::new(x), Box::new(self.soma()?), n);
                     } else if self.se("IN") {
                         self.exige_s("(")?;
-                        a = if Self::eh(self.ver(), "SELECT") {
+                        a = if Self::eh(self.ver(), "SELECT") || Self::eh(self.ver(), "WITH") {
                             Expr::EmConsulta(Box::new(a), Box::new(self.select()?), n)
                         } else if matches!(self.ver(), T::S(")")) {
                             Expr::Em(Box::new(a), vec![], n)
@@ -974,7 +1202,15 @@ impl<'a> Leitor<'a> {
             });
         }
         self.se_s("+");
-        self.primario()
+        let mut e = self.primario()?;
+        while self.se("COLLATE") {
+            match self.nome()?.to_uppercase().as_str() {
+                "NOCASE" => e = Expr::SemCaixa(Box::new(e)),
+                "BINARY" => {}
+                _ => return self.falha("só COLLATE NOCASE é aceito"),
+            }
+        }
+        Ok(e)
     }
 
     fn primario(&mut self) -> Res<Expr> {
@@ -1003,7 +1239,7 @@ impl<'a> Leitor<'a> {
                 _ => return self.falha("esperava o nome do parâmetro"),
             },
             T::S("(") => {
-                let e = if Self::eh(self.ver(), "SELECT") {
+                let e = if Self::eh(self.ver(), "SELECT") || Self::eh(self.ver(), "WITH") {
                     Expr::Consulta(Box::new(self.select()?))
                 } else {
                     self.expr()?
@@ -1061,11 +1297,12 @@ impl<'a> Leitor<'a> {
                 Expr::Converte(Box::new(e), t)
             }
             T::Id(n, false) if matches!(self.ver(), T::S("(")) && !["IN", "AND", "OR", "NOT"].contains(&n.to_ascii_uppercase().as_str()) => {
-                if n.eq_ignore_ascii_case("EXISTS") {
-                    self.i = inicio;
-                    return self.falha("EXISTS ainda não é aceito");
-                }
                 self.i += 1;
+                if n.eq_ignore_ascii_case("EXISTS") {
+                    let q = self.select()?;
+                    self.exige_s(")")?;
+                    return Ok(Expr::Existe(Box::new(q)));
+                }
                 let n = n.to_ascii_lowercase();
                 if self.se_s("*") {
                     self.exige_s(")")?;

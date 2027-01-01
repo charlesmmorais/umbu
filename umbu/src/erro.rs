@@ -12,6 +12,10 @@ pub enum Erro {
     Regra(String),
     /// O arquivo está aberto em outro lugar.
     EmUso(String),
+    /// Senha errada, ausente ou desnecessária.
+    Senha(String),
+    /// O comando passou do tempo permitido ou foi cancelado.
+    Interrompido(String),
 }
 
 pub type Res<T> = Result<T, Erro>;
@@ -21,7 +25,7 @@ impl fmt::Display for Erro {
         match self {
             Erro::Midia(m) => write!(f, "falha de leitura ou gravação: {m}"),
             Erro::Corrompido(m) => write!(f, "dado corrompido: {m}"),
-            Erro::Sql(m) | Erro::Regra(m) | Erro::EmUso(m) => f.write_str(m),
+            Erro::Sql(m) | Erro::Regra(m) | Erro::EmUso(m) | Erro::Senha(m) | Erro::Interrompido(m) => f.write_str(m),
         }
     }
 }

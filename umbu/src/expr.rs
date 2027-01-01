@@ -1,5 +1,6 @@
 //! Cálculo de expressões.
 
+use crate::consulta::{Fonte, Leitura};
 use crate::erro::{Erro, Res};
 use crate::sql::{Expr, Op, Passo};
 use crate::valor::{hex, Tipo, Valor};
@@ -34,6 +35,8 @@ pub struct Ctx<'a> {
     pub params: &'a Params,
     pub agg: &'a [Valor],
     pub agora: i64,
+    /// Para consultas internas que dependem da linha.
+    pub sub: Option<(&'a Leitura<'a>, &'a Arc<Vec<Fonte>>)>,
 }
 
 fn erro<X>(m: impl Into<String>) -> Res<X> {
@@ -312,8 +315,14 @@ pub fn calcular(e: &Expr, env: &Env, c: &Ctx) -> Res<Valor> {
             let a = a.iter().map(v).collect::<Res<Vec<_>>>()?;
             funcao(n, a, c)?
         }
+        Expr::SemCaixa(a) => v(a)?.sem_caixa(),
+        Expr::Ajusta(a, t) => v(a)?.comparar_como(*t),
+        Expr::Dependente(q, uso, _) => match c.sub {
+            Some((l, f)) => l.dependente(q, uso, env, f, c)?,
+            None => return erro("consulta interna não é aceita aqui"),
+        },
         Expr::ContaTudo => return erro("COUNT não pode ser usado aqui"),
-        Expr::Nome(_) | Expr::Consulta(_) | Expr::EmConsulta(..) => return erro("nome ou consulta não é aceito aqui"),
+        Expr::Nome(_) | Expr::Consulta(_) | Expr::Existe(_) | Expr::EmConsulta(..) => return erro("nome ou consulta não é aceito aqui"),
     })
 }
 

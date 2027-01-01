@@ -6,19 +6,26 @@
 //! no meio, a verificação falha e vale o commit anterior.
 
 use crate::armazem::Armazem;
+use crate::banco::SenhaCopia;
+use crate::cofre::{sortear, Cofre, Fechadura, CUSTO, EXTRA};
 use crate::erro::{Erro, Res};
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 pub type B = Arc<[u8]>;
 
 const BLOCO: u64 = 4096;
-const VERSAO: u32 = 1;
+/// A versão 1 é a do Umbu 0.1: sem criptografia. Ainda é lida e gravada.
+const VERSAO: u32 = 2;
 /// Tamanho a partir do qual um nó é dividido.
 const NO_MAX: usize = 2048;
-const CAB_COMMIT: usize = 96;
+/// Parte usada do cabeçalho de commit, antes da autenticação.
+const CAB_USADO: usize = 80;
+/// Árvore de verdade tem menos de 10 níveis; mais que isto é arquivo adulterado.
+const NIVEIS: u32 = 40;
 /// A cada tantos commits, o cabeçalho guarda onde está o último.
 const DICA_A_CADA: u64 = 256;
 const CACHE: usize = 8192;
@@ -60,6 +67,8 @@ struct Cab {
     dica: u64,
     /// Tamanho da área logo após a última compactação.
     compacto: u64,
+    versao: u32,
+    fechadura: Option<Fechadura>,
 }
 
 #[derive(Default)]
@@ -97,6 +106,23 @@ pub struct Motor {
     pub avisos: Vec<String>,
     pub auto_compactar: bool,
     pub compactar_min: u64,
+    cofre: Option<Arc<Cofre>>,
+    so_leitura: bool,
+    /// Commits desde a última dica.
+    sem_dica: u64,
+    /// Limite de tempo do comando em curso.
+    pub prazo: Cell<Option<Instant>>,
+    /// Ligado por outra thread para cancelar o comando em curso.
+    pub parar: Arc<AtomicBool>,
+    passos: Cell<u32>,
+}
+
+#[derive(Clone, Default)]
+pub struct Opcoes {
+    pub senha: Option<String>,
+    pub so_leitura: bool,
+    /// Custo da senha em um banco novo. Existe para os testes, que abrem milhares de bancos.
+    pub custo: Option<(u32, u32)>,
 }
 
 fn u32_em(b: &[u8], i: usize) -> u32 {
@@ -112,27 +138,59 @@ pub fn agora_ms() -> i64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as i64)
 }
 
+const CAB_FIXO: usize = 60 + Fechadura::TAMANHO;
+
 impl Cab {
-    fn bytes(&self) -> Vec<u8> {
+    /// Bytes do cabeçalho de cada commit.
+    fn commit(&self) -> usize {
+        if self.versao == 1 { 96 } else { 128 }
+    }
+
+    fn bytes(&self, cofre: &Option<Arc<Cofre>>) -> Res<Vec<u8>> {
         let mut b = b"UMBU".to_vec();
-        b.extend(VERSAO.to_le_bytes());
+        b.extend(self.versao.to_le_bytes());
         for v in [self.id, self.serie, self.geracao, self.inicio, self.dica, self.compacto] {
             b.extend(v.to_le_bytes());
         }
+        if self.versao > 1 {
+            b.extend((self.fechadura.is_some() as u32).to_le_bytes());
+            b.extend(self.fechadura.as_ref().map(Fechadura::bytes).unwrap_or_default());
+            b.resize(CAB_FIXO, 0);
+            b.extend(selo(cofre, &b)?);
+        }
         b.extend(crc32fast::hash(&b).to_le_bytes());
         b.resize(BLOCO as usize, 0);
-        b
+        Ok(b)
     }
+
+    /// Ainda sem conferir a autenticação, que depende da senha.
     fn de(b: &[u8]) -> Res<Option<Cab>> {
-        if &b[..4] != b"UMBU" || crc32fast::hash(&b[..56]) != u32_em(b, 56) {
+        let versao = u32_em(b, 4);
+        let fim = if versao == 1 { 56 } else { CAB_FIXO + EXTRA };
+        if &b[..4] != b"UMBU" || (versao <= VERSAO && crc32fast::hash(&b[..fim]) != u32_em(b, fim)) {
             return Ok(None);
         }
-        if u32_em(b, 4) != VERSAO {
-            return Err(Erro::Midia(format!("formato {} não é aceito por esta versão do Umbu", u32_em(b, 4))));
+        if !(1..=VERSAO).contains(&versao) {
+            return Err(Erro::Midia(format!("o arquivo usa o formato {versao}, de uma versão mais nova do Umbu")));
         }
         let v = |i: usize| u64_em(b, 8 + 8 * i);
-        Ok(Some(Cab { id: v(0), serie: v(1), geracao: v(2), inicio: v(3), dica: v(4), compacto: v(5) }))
+        let fechadura = (versao > 1 && u32_em(b, 56) == 1).then(|| Fechadura::de(&b[60..CAB_FIXO]));
+        let c = Cab { id: v(0), serie: v(1), geracao: v(2), inicio: v(3), dica: v(4), compacto: v(5), versao, fechadura };
+        // Posições impossíveis só aparecem em arquivo adulterado.
+        let certo = |p: u64| p % BLOCO == 0 && (2 * BLOCO..1 << 62).contains(&p);
+        Ok((certo(c.inicio) && (c.dica == 0 || (certo(c.dica) && c.dica >= c.inicio)) && c.serie.max(c.geracao).max(c.compacto) < 1 << 60).then_some(c))
     }
+}
+
+/// Autenticação de um cabeçalho que fica às claras.
+fn selo(cofre: &Option<Arc<Cofre>>, b: &[u8]) -> Res<Vec<u8>> {
+    cofre.as_ref().map_or(Ok(vec![0; EXTRA]), |c| c.fechar(b, &[]))
+}
+fn contexto(id: u64, pos: u64) -> [u8; 16] {
+    let mut c = [0; 16];
+    c[..8].copy_from_slice(&id.to_le_bytes());
+    c[8..].copy_from_slice(&pos.to_le_bytes());
+    c
 }
 
 // ---------- nós ----------
@@ -235,8 +293,31 @@ impl No {
                 f.push((k, v.into()));
             }
         }
-        (n > 0 && i == b.len()).then(|| if ramo { No::Ramo(r) } else { No::Folha(f) })
+        // A primeira chave de um ramo não conta: vale como "menos infinito".
+        let crescente = f.windows(2).all(|p| p[0].0 < p[1].0) && r.get(1..).unwrap_or(&[]).windows(2).all(|p| p[0].0 < p[1].0);
+        let no = if ramo { No::Ramo(r) } else { No::Folha(f) };
+        (n > 0 && i == b.len() && crescente).then_some(no)
     }
+
+    /// Se todas as chaves estão entre `lo` (inclusive) e `hi` (exclusive). Assim um
+    /// arquivo adulterado não consegue usar o mesmo nó em dois lugares, o que faria a
+    /// leitura crescer sem limite. A primeira chave de um ramo não conta: vale como
+    /// "menos infinito".
+    fn cabe_em(&self, (lo, hi): Faixa) -> bool {
+        let certo = |a: Option<&B>, b: Option<&B>| a.is_none_or(|a| &**a >= lo) && b.is_none_or(|b| hi.is_none_or(|h| &**b < h));
+        match self {
+            No::Folha(v) => certo(v.first().map(|x| &x.0), v.last().map(|x| &x.0)),
+            No::Ramo(v) => certo(v.get(1).map(|x| &x.0), v.get(1..).and_then(|v| v.last()).map(|x| &x.0)),
+        }
+    }
+}
+
+/// Chaves possíveis em uma parte da árvore.
+type Faixa<'x> = (&'x [u8], Option<&'x [u8]>);
+
+/// A parte da faixa que toca ao filho `i`.
+fn faixa_do<'x>(v: &'x [(B, Filho)], i: usize, (lo, hi): Faixa<'x>) -> Faixa<'x> {
+    (if i == 0 { lo } else { &v[i].0 }, v.get(i + 1).map_or(hi, |x| Some(&x.0)))
 }
 
 /// Posição do filho que pode conter `k`. A primeira chave vale como "menos infinito".
@@ -247,6 +328,10 @@ fn qual(v: &[(B, Filho)], k: &[u8]) -> usize {
 /// Acumula o corpo de um commit e grava em pedaços.
 struct Escritor {
     pos: u64,
+    /// Tamanho do cabeçalho de commit.
+    cab: u64,
+    id: u64,
+    cofre: Option<Arc<Cofre>>,
     buf: Vec<u8>,
     /// Bytes do corpo já enviados para a mídia.
     enviados: u64,
@@ -254,20 +339,24 @@ struct Escritor {
 }
 
 impl Escritor {
-    fn novo(pos: u64) -> Self {
-        Self { pos, buf: vec![], enviados: 0, crc: crc32fast::Hasher::new() }
+    fn novo(m: &Motor, pos: u64) -> Self {
+        let cofre = m.cofre.clone();
+        Self { pos, cab: m.cab.commit() as u64, id: m.cab.id, cofre, buf: vec![], enviados: 0, crc: crc32fast::Hasher::new() }
     }
     fn no(&mut self, arm: &mut dyn Armazem, n: &No) -> Res<u64> {
-        let p = self.pos + CAB_COMMIT as u64 + self.enviados + self.buf.len() as u64;
-        let i = self.buf.len();
-        self.buf.extend([0; 8]);
-        n.escrever(&mut self.buf);
-        let (t, c) = ((self.buf.len() - i - 8) as u32, crc32fast::hash(&self.buf[i + 8..]));
-        self.buf[i..i + 4].copy_from_slice(&t.to_le_bytes());
-        self.buf[i + 4..i + 8].copy_from_slice(&c.to_le_bytes());
+        let p = self.pos + self.cab + self.enviados + self.buf.len() as u64;
+        let mut d = vec![];
+        n.escrever(&mut d);
+        if let Some(c) = &self.cofre {
+            d = c.fechar(&contexto(self.id, p), &d)?;
+        }
+        let t = u32::try_from(d.len()).map_err(|_| Erro::Regra("o valor é grande demais; o limite é 1 GB".into()))?;
+        self.buf.extend(t.to_le_bytes());
+        self.buf.extend(crc32fast::hash(&d).to_le_bytes());
+        self.buf.extend(d);
         if self.buf.len() >= 1 << 20 {
             self.crc.update(&self.buf);
-            arm.gravar(self.pos + CAB_COMMIT as u64 + self.enviados, &self.buf)?;
+            arm.gravar(self.pos + self.cab + self.enviados, &self.buf)?;
             self.enviados += self.buf.len() as u64;
             self.buf.clear();
         }
@@ -278,26 +367,69 @@ impl Escritor {
 impl Motor {
     // ---------- abrir ----------
 
-    pub fn abrir(mut arm: Box<dyn Armazem + Send>) -> Res<Motor> {
+    pub fn abrir(arm: Box<dyn Armazem + Send>) -> Res<Motor> {
+        Self::abrir_com(arm, &Opcoes::default())
+    }
+
+    pub fn abrir_com(mut arm: Box<dyn Armazem + Send>, o: &Opcoes) -> Res<Motor> {
         let tam = arm.tamanho()?;
         let mut cabs = vec![];
         let mut inicio = vec![0; tam.min(2 * BLOCO) as usize];
         arm.ler(0, &mut inicio)?;
         for i in 0..tam.min(2 * BLOCO) / BLOCO {
-            let b = &inicio[(i * BLOCO) as usize..((i + 1) * BLOCO) as usize];
-            if let Some(c) = Cab::de(b)? {
-                cabs.push((c.serie, i, c));
+            let b = inicio[(i * BLOCO) as usize..((i + 1) * BLOCO) as usize].to_vec();
+            if let Some(c) = Cab::de(&b)? {
+                cabs.push((c, i, b));
             }
         }
-        let Some((_, bloco_cab, cab)) = cabs.into_iter().max_by_key(|c| c.0) else {
+        if cabs.is_empty() {
             // Vazio, ou criação interrompida antes do primeiro commit.
             let nosso = inicio.iter().all(|b| *b == 0) || inicio.starts_with(b"UMBU");
-            if tam == 0 || (tam <= 2 * BLOCO && nosso) {
-                return Self::criar(arm);
+            if !o.so_leitura && (tam == 0 || (tam <= 2 * BLOCO && nosso)) {
+                return Self::criar(arm, o.senha.as_deref().map(|s| (s, o.custo.unwrap_or(CUSTO))));
             }
             return Err(Erro::Corrompido("o arquivo não é um banco Umbu, ou os dois cabeçalhos estão danificados".into()));
-        };
-        let mut m = Motor {
+        }
+        cabs.sort_by_key(|c| std::cmp::Reverse(c.0.serie));
+        let mut ultimo_erro = None;
+        let mut errada = None;
+        for (cab, bloco_cab, b) in cabs {
+            let cofre = match (&cab.fechadura, &o.senha) {
+                (None, None) => None,
+                (None, Some(_)) => {
+                    return Err(Erro::Senha("este banco não tem senha; abra sem senha e use a cópia com senha para protegê-lo".into()))
+                }
+                (Some(_), None) => return Err(Erro::Senha("este banco é protegido por senha".into())),
+                // A senha já não serviu nesta mesma fechadura.
+                (Some(f), Some(_)) if errada.as_ref() == Some(f) => continue,
+                (Some(f), Some(s)) => match f.abrir(s) {
+                    Ok(c) => Some(Arc::new(c)),
+                    // O outro cabeçalho pode ter a senha anterior a uma troca interrompida.
+                    Err(e) => {
+                        errada = Some(f.clone());
+                        ultimo_erro = Some(e);
+                        continue;
+                    }
+                },
+            };
+            if let Some(c) = &cofre {
+                if c.abrir(&b[..CAB_FIXO], &b[CAB_FIXO..CAB_FIXO + EXTRA]).is_none() {
+                    return Err(Erro::Corrompido("o cabeçalho foi adulterado".into()));
+                }
+            }
+            let mut m = Self::montar(arm, cab, bloco_cab, cofre, o.so_leitura);
+            m.recuperar(tam)?;
+            if !o.so_leitura {
+                // Um commit pode ter sido lido do cache do sistema sem estar na mídia.
+                m.arm.get_mut().sincronizar()?;
+            }
+            return Ok(m);
+        }
+        Err(ultimo_erro.unwrap())
+    }
+
+    fn montar(arm: Box<dyn Armazem + Send>, cab: Cab, bloco_cab: u64, cofre: Option<Arc<Cofre>>, so_leitura: bool) -> Motor {
+        Motor {
             arm: RefCell::new(arm),
             cache: Default::default(),
             fim: cab.inicio,
@@ -308,40 +440,40 @@ impl Motor {
             avisos: vec![],
             auto_compactar: true,
             compactar_min: COMPACTAR_MIN,
-        };
-        m.recuperar(tam)?;
-        // Um commit pode ter sido lido do cache do sistema sem estar na mídia.
-        m.arm.get_mut().sincronizar()?;
-        Ok(m)
+            cofre,
+            so_leitura,
+            sem_dica: 0,
+            prazo: Cell::new(None),
+            parar: Default::default(),
+            passos: Cell::new(0),
+        }
     }
 
-    fn criar(mut arm: Box<dyn Armazem + Send>) -> Res<Motor> {
-        let semente = (agora_ms() as u64) ^ ((std::process::id() as u64) << 44) ^ (&arm as *const _ as u64);
-        let cab = Cab { id: semente, serie: 1, geracao: 1, inicio: 2 * BLOCO, dica: 0, compacto: 0 };
-        let mut b = cab.bytes();
+    fn criar(arm: Box<dyn Armazem + Send>, senha: Option<(&str, (u32, u32))>) -> Res<Motor> {
+        let (fechadura, cofre) = match senha {
+            Some((s, custo)) => Fechadura::nova(s, custo).map(|(f, c)| (Some(f), Some(Arc::new(c))))?,
+            None => (None, None),
+        };
+        Self::criar_com(arm, fechadura, cofre)
+    }
+
+    fn criar_com(mut arm: Box<dyn Armazem + Send>, fechadura: Option<Fechadura>, cofre: Option<Arc<Cofre>>) -> Res<Motor> {
+        let id = u64::from_le_bytes(sortear()?);
+        let cab = Cab { id, serie: 1, geracao: 1, inicio: 2 * BLOCO, dica: 0, compacto: 0, versao: VERSAO, fechadura };
+        let mut b = cab.bytes(&cofre)?;
         b.resize(2 * BLOCO as usize, 0);
         arm.gravar(0, &b)?;
         arm.sincronizar()?;
-        Ok(Motor {
-            arm: RefCell::new(arm),
-            cache: Default::default(),
-            fim: cab.inicio,
-            cab,
-            bloco_cab: 0,
-            atual: None,
-            quebrado: false,
-            avisos: vec![],
-            auto_compactar: true,
-            compactar_min: COMPACTAR_MIN,
-        })
+        Ok(Self::montar(arm, cab, 0, cofre, false))
     }
 
     /// Lê o cabeçalho do commit em `pos`. Com `corpo`, confere também o conteúdo.
     fn ler_commit(&self, pos: u64, tam: u64, corpo: bool) -> Res<Option<(Commit, u64)>> {
-        if pos + CAB_COMMIT as u64 > tam {
+        let cab = self.cab.commit() as u64;
+        if pos + cab > tam {
             return Ok(None);
         }
-        let mut b = [0; CAB_COMMIT];
+        let mut b = vec![0; cab as usize];
         let mut arm = self.arm.borrow_mut();
         arm.ler(pos, &mut b)?;
         let v = |i: usize| u64_em(&b, 4 + 8 * i);
@@ -350,7 +482,7 @@ impl Motor {
         }
         // id, geração, posição, número, anterior, raiz, horário e tamanho do corpo.
         let n = v(7);
-        if v(0) != self.cab.id || v(1) != self.cab.geracao || v(2) != pos || n > tam - pos - CAB_COMMIT as u64 {
+        if v(0) != self.cab.id || v(1) != self.cab.geracao || v(2) != pos || n > tam - pos - cab {
             return Ok(None);
         }
         if corpo {
@@ -358,7 +490,7 @@ impl Motor {
             let mut buf = vec![0; n.min(1 << 20) as usize];
             while i < n {
                 let t = (n - i).min(1 << 20) as usize;
-                arm.ler(pos + CAB_COMMIT as u64 + i, &mut buf[..t])?;
+                arm.ler(pos + cab + i, &mut buf[..t])?;
                 h.update(&buf[..t]);
                 i += t as u64;
             }
@@ -366,8 +498,15 @@ impl Motor {
                 return Ok(None);
             }
         }
+        if let Some(c) = &self.cofre {
+            if c.abrir(&b[..CAB_USADO], &b[CAB_USADO..CAB_USADO + EXTRA]).is_none() {
+                return Err(Erro::Corrompido(format!("o commit {} foi adulterado", v(3))));
+            }
+        }
         let c = Commit { pos, numero: v(3), anterior: v(4), raiz: v(5), horario: v(6) as i64 };
-        Ok(Some((c, pos + no_bloco(CAB_COMMIT as u64 + n))))
+        let fim = pos + no_bloco(cab + n);
+        let certo = (c.raiz == 0 || c.raiz < fim) && c.anterior < pos && c.numero < 1 << 62;
+        Ok(certo.then_some((c, fim)))
     }
 
     fn recuperar(&mut self, tam: u64) -> Res<()> {
@@ -409,8 +548,9 @@ impl Motor {
     fn gravar_cab(&mut self, mut cab: Cab) -> Res<()> {
         cab.serie = self.cab.serie + 1;
         let outro = 1 - self.bloco_cab;
+        let b = cab.bytes(&self.cofre)?;
         let arm = self.arm.get_mut();
-        arm.gravar(outro * BLOCO, &cab.bytes())?;
+        arm.gravar(outro * BLOCO, &b)?;
         arm.sincronizar()?;
         (self.cab, self.bloco_cab) = (cab, outro);
         Ok(())
@@ -443,11 +583,11 @@ impl Motor {
 
     fn ler_no(&self, p: u64) -> Res<No> {
         let ruim = || Erro::Corrompido(format!("nó na posição {p}"));
-        if p + 8 > self.fim {
+        if p < 2 * BLOCO || p + 8 > self.fim {
             return Err(ruim());
         }
         let mut arm = self.arm.borrow_mut();
-        let mut b = vec![0; (self.fim - p).min(NO_MAX as u64 + 8) as usize];
+        let mut b = vec![0; (self.fim - p).min((NO_MAX + 8 + EXTRA) as u64) as usize];
         arm.ler(p, &mut b)?;
         let (t, c) = (u32_em(&b, 0) as usize, u32_em(&b, 4));
         if t as u64 > self.fim - p - 8 {
@@ -462,7 +602,38 @@ impl Motor {
         if crc32fast::hash(d) != c {
             return Err(ruim());
         }
-        No::de(d).ok_or_else(ruim)
+        let n = match &self.cofre {
+            Some(c) => No::de(&c.abrir(&contexto(self.cab.id, p), d).ok_or_else(ruim)?),
+            None => No::de(d),
+        };
+        let n = n.ok_or_else(ruim)?;
+        // Um nó é gravado depois dos filhos. Isso impede que um arquivo adulterado crie um ciclo.
+        if let No::Ramo(v) = &n {
+            if v.iter().any(|(_, f)| matches!(f, Filho::Disco(q) if *q >= p)) {
+                return Err(ruim());
+            }
+        }
+        Ok(n)
+    }
+
+    fn nivel(n: u32) -> Res<u32> {
+        if n > NIVEIS { Err(Erro::Corrompido("árvore funda demais".into())) } else { Ok(n + 1) }
+    }
+
+    /// Confere, de tempos em tempos, se o comando deve parar.
+    pub fn vigiar(&self) -> Res<()> {
+        let n = self.passos.get().wrapping_add(1);
+        self.passos.set(n);
+        if n % 64 != 0 {
+            return Ok(());
+        }
+        if self.parar.swap(false, Ordering::Relaxed) {
+            return Err(Erro::Interrompido("o comando foi cancelado".into()));
+        }
+        if self.prazo.get().is_some_and(|p| Instant::now() > p) {
+            return Err(Erro::Interrompido("o comando passou do tempo permitido".into()));
+        }
+        Ok(())
     }
 
     pub fn ler(&self, raiz: &Raiz, k: &[u8]) -> Res<Option<B>> {
@@ -489,7 +660,7 @@ impl Motor {
         f: &mut dyn FnMut(&B, &B) -> Result<bool, E>,
     ) -> Result<(), E> {
         if let Some(r) = raiz {
-            self.varrer_no(r, de, ate, reverso, f)?;
+            self.varrer_no(r, de, ate, reverso, f, (&[], None), 0)?;
         }
         Ok(())
     }
@@ -501,8 +672,15 @@ impl Motor {
         ate: Option<&[u8]>,
         reverso: bool,
         f: &mut dyn FnMut(&B, &B) -> Result<bool, E>,
+        faixa: Faixa,
+        nivel: u32,
     ) -> Result<bool, E> {
+        self.vigiar()?;
+        let nivel = Self::nivel(nivel)?;
         let n = self.carregar(r)?;
+        if !n.cabe_em(faixa) {
+            return Err(Erro::Corrompido("nó fora do lugar".into()).into());
+        }
         match &*n {
             No::Folha(v) => {
                 let a = v.partition_point(|(k, _)| &**k < de);
@@ -527,7 +705,7 @@ impl Motor {
                 let b = ate.map_or(v.len(), |x| v.partition_point(|(k, _)| &**k < x)).max(a + 1);
                 for j in 0..b - a {
                     let i = if reverso { b - 1 - j } else { a + j };
-                    if !self.varrer_no(&v[i].1, de, ate, reverso, f)? {
+                    if !self.varrer_no(&v[i].1, de, ate, reverso, f, faixa_do(v, i, faixa), nivel)? {
                         return Ok(false);
                     }
                 }
@@ -554,7 +732,7 @@ impl Motor {
             return Ok(());
         };
         let mut partes = vec![];
-        self.inserir_no(self.tomar(r)?, k, v, &mut partes)?;
+        self.inserir_no(self.tomar(r)?, k, v, &mut partes, 0)?;
         while partes.len() > 1 {
             let itens = partes.drain(..).map(|(k, n)| (k, Filho::Mem(Arc::new(n)))).collect();
             No::Ramo(itens).dividir(false, &mut partes);
@@ -563,7 +741,8 @@ impl Motor {
         Ok(())
     }
 
-    fn inserir_no(&self, mut no: No, k: B, v: B, saida: &mut Vec<(B, No)>) -> Res<()> {
+    fn inserir_no(&self, mut no: No, k: B, v: B, saida: &mut Vec<(B, No)>, nivel: u32) -> Res<()> {
+        let nivel = Self::nivel(nivel)?;
         let fim = match &mut no {
             No::Folha(itens) => match itens.binary_search_by(|(c, _)| c.cmp(&k)) {
                 Ok(i) => {
@@ -579,7 +758,7 @@ impl Motor {
                 let i = qual(itens, &k);
                 let filho = std::mem::replace(&mut itens[i].1, Filho::Disco(0));
                 let mut partes = vec![];
-                self.inserir_no(self.tomar(filho)?, k, v, &mut partes)?;
+                self.inserir_no(self.tomar(filho)?, k, v, &mut partes, nivel)?;
                 let cresceu = partes.len() > 1;
                 for (j, (pk, n)) in partes.into_iter().enumerate() {
                     let f = Filho::Mem(Arc::new(n));
@@ -603,7 +782,7 @@ impl Motor {
         }
         let Some(r) = raiz.take() else { return Ok(false) };
         let no = self.tomar(r)?;
-        let mut novo = self.remover_no(no, k)?;
+        let mut novo = self.remover_no(no, k, 0)?;
         // Ramo com um só filho não serve para nada.
         loop {
             novo = match novo {
@@ -615,7 +794,8 @@ impl Motor {
         Ok(true)
     }
 
-    fn remover_no(&self, no: No, k: &[u8]) -> Res<Option<No>> {
+    fn remover_no(&self, no: No, k: &[u8], nivel: u32) -> Res<Option<No>> {
+        let nivel = Self::nivel(nivel)?;
         match no {
             No::Folha(mut v) => {
                 v.retain(|(c, _)| &**c != k);
@@ -624,7 +804,7 @@ impl Motor {
             No::Ramo(mut v) => {
                 let i = qual(&v, k);
                 let filho = std::mem::replace(&mut v[i].1, Filho::Disco(0));
-                match self.remover_no(self.tomar(filho)?, k)? {
+                match self.remover_no(self.tomar(filho)?, k, nivel)? {
                     None => {
                         v.remove(i);
                     }
@@ -688,16 +868,64 @@ impl Motor {
         Ok(p)
     }
 
-    /// Copia a árvore inteira para o escritor.
-    fn copiar(&self, f: &Filho, e: &mut Escritor) -> Res<u64> {
-        let Filho::Disco(p) = f else { unreachable!("compactação só depois do commit") };
+    /// Copia a árvore inteira para o escritor, que pode ser de outro banco.
+    fn copiar(&self, f: &Filho, e: &mut Escritor, para: &RefCell<Box<dyn Armazem + Send>>, faixa: Faixa, nivel: u32) -> Res<u64> {
+        let Filho::Disco(p) = f else { unreachable!("cópia só do que já foi confirmado") };
+        let nivel = Self::nivel(nivel)?;
         let mut n = self.ler_no(*p)?;
+        if !n.cabe_em(faixa) {
+            return Err(Erro::Corrompido("nó fora do lugar".into()));
+        }
         if let No::Ramo(v) = &mut n {
-            for (_, f) in v {
-                *f = Filho::Disco(self.copiar(f, e)?);
+            for i in 0..v.len() {
+                v[i].1 = Filho::Disco(self.copiar(&v[i].1, e, para, faixa_do(v, i, faixa), nivel)?);
             }
         }
-        e.no(&mut **self.arm.borrow_mut(), &n)
+        e.no(&mut **para.borrow_mut(), &n)
+    }
+
+    /// Grava a versão confirmada em um banco novo, com senha própria ou sem senha.
+    /// O histórico não vai junto.
+    pub fn copiar_para(&self, arm: Box<dyn Armazem + Send>, senha: &SenhaCopia) -> Res<()> {
+        let mut d = match (senha, &self.cab.fechadura, &self.cofre) {
+            (SenhaCopia::Nova(s), ..) => Motor::criar(arm, Some((s, CUSTO)))?,
+            // A mesma chave, com outro identificador: a senha atual abre a cópia.
+            (SenhaCopia::Mesma, Some(f), Some(c)) => Motor::criar_com(arm, Some(f.clone()), Some(c.clone()))?,
+            _ => Motor::criar(arm, None)?,
+        };
+        let Some(c) = &self.atual else { return Ok(()) };
+        let mut e = Escritor::novo(&d, d.fim);
+        let raiz = match self.raiz() {
+            Some(f) => self.copiar(&f, &mut e, &d.arm, (&[], None), 0)?,
+            None => 0,
+        };
+        let (c, fim) = d.fechar_commit(e, d.cab.geracao, c.numero, c.horario, 0, raiz)?;
+        let (dica, compacto) = (c.pos, fim - d.cab.inicio);
+        (d.atual, d.fim) = (Some(c), fim);
+        d.gravar_cab(Cab { dica, compacto, ..d.cab.clone() })
+    }
+
+    /// Troca a senha sem regravar os dados.
+    pub fn trocar_senha(&mut self, nova: &str) -> Res<()> {
+        let Some(c) = &self.cofre else {
+            return Err(Erro::Senha("este banco não tem senha; faça uma cópia com senha".into()));
+        };
+        if self.so_leitura {
+            return Err(Erro::Regra("o banco foi aberto só para leitura".into()));
+        }
+        let fechadura = Some(Fechadura::trocar(c, nova)?);
+        // Duas vezes, para a senha antiga não sobrar no outro bloco.
+        for _ in 0..2 {
+            self.gravar_cab(Cab { fechadura: fechadura.clone(), ..self.cab.clone() })?;
+        }
+        Ok(())
+    }
+    /// Número do último commit; zero no banco vazio.
+    pub fn numero(&self) -> u64 {
+        self.atual.as_ref().map_or(0, |c| c.numero)
+    }
+    pub fn so_leitura(&self) -> bool {
+        self.so_leitura
     }
 
     fn fechar_commit(&mut self, mut e: Escritor, geracao: u64, numero: u64, horario: i64, anterior: u64, raiz: u64) -> Res<(Commit, u64)> {
@@ -711,16 +939,17 @@ impl Motor {
         let c = crc32fast::hash(&b[..72]);
         b.extend(c.to_le_bytes());
         b.extend(e.crc.finalize().to_le_bytes());
-        b.resize(CAB_COMMIT, 0);
-        let total = no_bloco(CAB_COMMIT as u64 + corpo);
-        let sobra = (total - CAB_COMMIT as u64 - corpo) as usize;
+        b.extend(if self.cab.versao > 1 { selo(&self.cofre, &b)? } else { vec![] });
+        b.resize(e.cab as usize, 0);
+        let total = no_bloco(e.cab + corpo);
+        let sobra = (total - e.cab - corpo) as usize;
         e.buf.resize(e.buf.len() + sobra, 0);
         let arm = self.arm.get_mut();
         if e.enviados == 0 {
             b.append(&mut e.buf);
             arm.gravar(e.pos, &b)?;
         } else {
-            arm.gravar(e.pos + CAB_COMMIT as u64 + e.enviados, &e.buf)?;
+            arm.gravar(e.pos + e.cab + e.enviados, &e.buf)?;
             arm.gravar(e.pos, &b)?;
         }
         arm.sincronizar()?;
@@ -742,8 +971,11 @@ impl Motor {
         if igual {
             return Ok(numero);
         }
+        if self.so_leitura {
+            return Err(Erro::Regra("o banco foi aberto só para leitura".into()));
+        }
         self.quebrado = true;
-        let mut e = Escritor::novo(self.fim);
+        let mut e = Escritor::novo(self, self.fim);
         let mut novos = vec![];
         let p = match raiz {
             Some(f) => self.gravar_sujos(f, &mut e, &mut novos)?,
@@ -757,7 +989,8 @@ impl Motor {
         for (p, n) in novos {
             self.cache.borrow_mut().por(p, n);
         }
-        if (numero + 1) % DICA_A_CADA == 0 {
+        self.sem_dica += 1;
+        if self.sem_dica >= DICA_A_CADA {
             self.guardar_dica()?;
         }
         self.quebrado = false;
@@ -769,6 +1002,7 @@ impl Motor {
 
     fn guardar_dica(&mut self) -> Res<()> {
         let dica = self.atual.as_ref().map_or(0, |c| c.pos);
+        self.sem_dica = 0;
         if dica == self.cab.dica {
             return Ok(());
         }
@@ -779,6 +1013,9 @@ impl Motor {
     pub fn compactar(&mut self) -> Res<()> {
         if self.quebrado {
             return Err(Erro::Midia("uma gravação anterior falhou; feche e abra o banco de novo".into()));
+        }
+        if self.so_leitura {
+            return Err(Erro::Regra("o banco foi aberto só para leitura".into()));
         }
         let Some(atual) = self.atual.clone() else { return Ok(()) };
         if atual.anterior == 0 && atual.pos == 2 * BLOCO {
@@ -791,9 +1028,9 @@ impl Motor {
                 break;
             }
             let inicio = if volta { 2 * BLOCO } else { self.fim };
-            let mut e = Escritor::novo(inicio);
+            let mut e = Escritor::novo(self, inicio);
             let p = match self.raiz() {
-                Some(f) => self.copiar(&f, &mut e)?,
+                Some(f) => self.copiar(&f, &mut e, &self.arm, (&[], None), 0)?,
                 None => 0,
             };
             let ger = self.cab.geracao + 1;
@@ -848,6 +1085,7 @@ impl Motor {
     /// Lê todos os nós e confere a ordem das chaves. Devolve quantas chaves há.
     pub fn verificar(&self) -> Res<u64> {
         let (mut n, mut ant): (u64, Option<B>) = (0, None);
+        // Lê do disco, não do que já estava na memória.
         *self.cache.borrow_mut() = Default::default();
         self.varrer::<Erro>(&self.raiz(), &[], None, false, &mut |k, _| {
             if ant.as_ref().is_some_and(|a| a >= k) {
@@ -863,7 +1101,8 @@ impl Motor {
 
 impl Drop for Motor {
     fn drop(&mut self) {
-        if !self.quebrado {
+        // Poucos commits são relidos rápido na abertura; não vale uma gravação a mais.
+        if !self.quebrado && !self.so_leitura && self.sem_dica > 32 {
             let _ = self.guardar_dica();
         }
     }

@@ -1,16 +1,29 @@
 //! Interface em C, para usar o Umbu de qualquer linguagem (`umbu.dll`).
 //!
 //! Textos são UTF-8 terminados em zero. Os que a DLL devolve precisam ser
-//! soltos com `umbu_liberar`. O mesmo banco pode ser usado por várias threads;
-//! os comandos entram em fila.
+//! soltos com `umbu_liberar`. Uma conexão pode ser usada por várias threads, e os
+//! comandos dela entram em fila. Um arquivo aceita várias conexões no mesmo programa.
 
-use crate::{Banco, Erro, Params, Res, Resultado, Valor};
+use crate::{Banco, Erro, Opcoes, Params, Res, Resultado, SenhaCopia, Valor};
 use serde_json::{json, Value as Json};
 use std::ffi::{c_char, c_int, CStr, CString};
 use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
 
-pub struct Conexao(Mutex<Banco>);
+pub struct Conexao {
+    b: Mutex<Banco>,
+    parar: Arc<AtomicBool>,
+}
+
+impl Conexao {
+    unsafe fn de<'a>(c: *mut Conexao) -> Res<MutexGuard<'a, Banco>> {
+        let c = c.as_ref().ok_or_else(|| Erro::Sql("banco fechado".into()))?;
+        // Uma trava envenenada vem de um erro interno, e o comando pode ter ficado pela metade.
+        c.b.lock().map_err(|_| Erro::Midia("erro interno anterior; feche e abra o banco de novo".into()))
+    }
+}
 
 fn texto(s: String) -> *mut c_char {
     CString::new(s.replace('\0', "\\u0000")).map_or(std::ptr::null_mut(), CString::into_raw)
@@ -24,7 +37,9 @@ unsafe fn ler<'a>(p: *const c_char) -> Res<&'a str> {
 }
 
 pub(crate) fn params_de(t: &str) -> Res<Params> {
-    let j: Json = serde_json::from_str(t).map_err(|e| Erro::Sql(format!("parâmetros não são JSON válido: {e}")))?;
+    params_json(serde_json::from_str(t).map_err(|e| Erro::Sql(format!("parâmetros não são JSON válido: {e}")))?)
+}
+fn params_json(j: Json) -> Res<Params> {
     let mut p = Params::default();
     match j {
         Json::Null => {}
@@ -55,6 +70,8 @@ fn falha(e: Erro) -> Json {
         Erro::Sql(_) => "sql",
         Erro::Regra(_) => "regra",
         Erro::EmUso(_) => "em_uso",
+        Erro::Senha(_) => "senha",
+        Erro::Interrompido(_) => "interrompido",
     };
     json!({"erro": e.to_string(), "tipo": tipo})
 }
@@ -64,6 +81,24 @@ fn proteger(f: impl FnOnce() -> Res<Json>) -> *mut c_char {
     texto(r.unwrap_or_else(|_| Err(Erro::Midia("erro interno; feche e abra o banco de novo".into()))).unwrap_or_else(falha).to_string())
 }
 
+fn opcoes_de(t: &str) -> Res<Opcoes> {
+    let ruim = |k: &str| Erro::Sql(format!("opção inválida: {k}"));
+    let j: Json = serde_json::from_str(t).map_err(|_| Erro::Sql("as opções não são JSON válido".into()))?;
+    let mut o = Opcoes::default();
+    for (k, v) in j.as_object().ok_or_else(|| ruim("esperava um objeto JSON"))? {
+        let ms = || v.as_u64().map(Duration::from_millis).ok_or_else(|| ruim(k));
+        match k.as_str() {
+            _ if v.is_null() => {}
+            "senha" => o.senha = Some(v.as_str().ok_or_else(|| ruim(k))?.into()),
+            "so_leitura" => o.so_leitura = v.as_bool().ok_or_else(|| ruim(k))?,
+            "espera_ms" => o.espera = ms()?,
+            "limite_ms" => o.limite = Some(ms()?),
+            _ => return Err(ruim(k)),
+        }
+    }
+    Ok(o)
+}
+
 /// Abre ou cria o banco. `:memory:` cria um banco só na memória. Em caso de
 /// falha devolve nulo e, se `erro` não for nulo, põe nele a mensagem.
 ///
@@ -71,12 +106,31 @@ fn proteger(f: impl FnOnce() -> Res<Json>) -> *mut c_char {
 /// `caminho` é um texto válido; `erro` é nulo ou aponta para um ponteiro.
 #[no_mangle]
 pub unsafe extern "C" fn umbu_abrir(caminho: *const c_char, erro: *mut *mut c_char) -> *mut Conexao {
+    umbu_abrir_com(caminho, std::ptr::null(), erro)
+}
+
+/// Como `umbu_abrir`, com opções em um objeto JSON: `senha`, `so_leitura`,
+/// `espera_ms` (por outra conexão) e `limite_ms` (de cada comando).
+///
+/// # Safety
+/// As mesmas regras de `umbu_abrir`; `opcoes` é nulo ou um texto válido.
+#[no_mangle]
+pub unsafe extern "C" fn umbu_abrir_com(caminho: *const c_char, opcoes: *const c_char, erro: *mut *mut c_char) -> *mut Conexao {
     let r = catch_unwind(AssertUnwindSafe(|| {
+        let o = if opcoes.is_null() { Opcoes::default() } else { opcoes_de(ler(opcoes)?)? };
         let c = ler(caminho)?;
-        if c == ":memory:" { Banco::em_memoria() } else { Banco::abrir(c) }
+        if c != ":memory:" {
+            return Banco::abrir_com(c, &o);
+        }
+        if o.senha.is_some() {
+            return Err(Erro::Senha("banco em memória não aceita senha".into()));
+        }
+        let mut b = Banco::em_memoria()?;
+        b.limite = o.limite;
+        Ok(b)
     }));
     match r.unwrap_or_else(|_| Err(Erro::Midia("erro interno ao abrir".into()))) {
-        Ok(b) => Box::into_raw(Box::new(Conexao(Mutex::new(b)))),
+        Ok(b) => Box::into_raw(Box::new(Conexao { parar: b.cancelador(), b: Mutex::new(b) })),
         Err(e) => {
             if !erro.is_null() {
                 *erro = texto(falha(e).to_string());
@@ -95,11 +149,23 @@ pub unsafe extern "C" fn umbu_abrir(caminho: *const c_char, erro: *mut *mut c_ch
 #[no_mangle]
 pub unsafe extern "C" fn umbu_executar(c: *mut Conexao, sql: *const c_char, params: *const c_char) -> *mut c_char {
     proteger(|| {
-        let c = c.as_ref().ok_or_else(|| Erro::Sql("banco fechado".into()))?;
         let p = if params.is_null() { Params::default() } else { params_de(ler(params)?)? };
-        // Uma trava envenenada vem de um pânico, e o comando pode ter ficado pela metade.
-        let mut b = c.0.lock().map_err(|_| Erro::Midia("erro interno anterior; feche e abra o banco de novo".into()))?;
-        b.executar(ler(sql)?, &p).map(sucesso)
+        Conexao::de(c)?.executar(ler(sql)?, &p).map(sucesso)
+    })
+}
+
+/// Executa o mesmo comando para cada item de `lista`, uma lista JSON de
+/// parâmetros. Fora de uma transação, ou valem todos ou nenhum.
+///
+/// # Safety
+/// As mesmas regras de `umbu_executar`.
+#[no_mangle]
+pub unsafe extern "C" fn umbu_executar_varios(c: *mut Conexao, sql: *const c_char, lista: *const c_char) -> *mut c_char {
+    proteger(|| {
+        let j: Json = serde_json::from_str(ler(lista)?).map_err(|e| Erro::Sql(format!("parâmetros não são JSON válido: {e}")))?;
+        let Json::Array(l) = j else { return Err(Erro::Sql("esperava uma lista de parâmetros".into())) };
+        let l = l.into_iter().map(params_json).collect::<Res<Vec<_>>>()?;
+        Conexao::de(c)?.executar_varios(ler(sql)?, &l).map(sucesso)
     })
 }
 
@@ -109,11 +175,48 @@ pub unsafe extern "C" fn umbu_executar(c: *mut Conexao, sql: *const c_char, para
 /// As mesmas regras de `umbu_executar`.
 #[no_mangle]
 pub unsafe extern "C" fn umbu_script(c: *mut Conexao, sql: *const c_char) -> *mut c_char {
+    proteger(|| Conexao::de(c)?.script(ler(sql)?).map(|mut v| sucesso(v.pop().unwrap_or_default())))
+}
+
+/// Grava em `destino`, que não pode existir, uma cópia da última versão
+/// confirmada. `opcoes` nulo mantém a senha; `{"senha": "x"}` troca a da cópia e
+/// `{"senha": null}` faz uma cópia sem senha.
+///
+/// # Safety
+/// As mesmas regras de `umbu_executar`; `opcoes` é nulo ou um texto válido.
+#[no_mangle]
+pub unsafe extern "C" fn umbu_copiar(c: *mut Conexao, destino: *const c_char, opcoes: *const c_char) -> *mut c_char {
     proteger(|| {
-        let c = c.as_ref().ok_or_else(|| Erro::Sql("banco fechado".into()))?;
-        let mut b = c.0.lock().map_err(|_| Erro::Midia("erro interno anterior; feche e abra o banco de novo".into()))?;
-        b.script(ler(sql)?).map(|mut v| sucesso(v.pop().unwrap_or_default()))
+        let j: Json = if opcoes.is_null() { json!({}) } else { serde_json::from_str(ler(opcoes)?).unwrap_or_default() };
+        let senha = match (j.as_object(), j.get("senha")) {
+            (Some(m), None) if m.is_empty() => SenhaCopia::Mesma,
+            (Some(_), Some(Json::String(s))) => SenhaCopia::Nova(s),
+            (Some(_), Some(Json::Null)) => SenhaCopia::Nenhuma,
+            _ => return Err(Erro::Sql("as opções da cópia são inválidas".into())),
+        };
+        Conexao::de(c)?.copiar(ler(destino)?.as_ref(), senha).map(|_| sucesso(Resultado::default()))
     })
+}
+
+/// Troca a senha de um banco que já tem senha.
+///
+/// # Safety
+/// As mesmas regras de `umbu_executar`.
+#[no_mangle]
+pub unsafe extern "C" fn umbu_trocar_senha(c: *mut Conexao, nova: *const c_char) -> *mut c_char {
+    proteger(|| Conexao::de(c)?.trocar_senha(ler(nova)?).map(|_| sucesso(Resultado::default())))
+}
+
+/// Cancela o comando em curso nesta conexão. É a única função feita para ser
+/// chamada de outra thread enquanto um comando roda.
+///
+/// # Safety
+/// `c` é nulo ou veio de `umbu_abrir` e não foi fechado.
+#[no_mangle]
+pub unsafe extern "C" fn umbu_cancelar(c: *mut Conexao) {
+    if let Some(c) = c.as_ref() {
+        c.parar.store(true, Ordering::Relaxed);
+    }
 }
 
 /// 1 se há uma transação aberta por BEGIN.
@@ -122,7 +225,7 @@ pub unsafe extern "C" fn umbu_script(c: *mut Conexao, sql: *const c_char) -> *mu
 /// `c` é nulo ou veio de `umbu_abrir` e não foi fechado.
 #[no_mangle]
 pub unsafe extern "C" fn umbu_em_transacao(c: *mut Conexao) -> c_int {
-    c.as_ref().and_then(|c| c.0.lock().ok().map(|b| b.em_transacao() as c_int)).unwrap_or(0)
+    c.as_ref().and_then(|c| c.b.lock().ok().map(|b| b.em_transacao() as c_int)).unwrap_or(0)
 }
 
 /// # Safety

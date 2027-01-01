@@ -59,6 +59,7 @@ fn ekv_publicado_falha_e_corrigido_nao() {
 
 #[test]
 fn motor_de_arquivo_resiste() {
-    aprova(&FabricaUmbu { sem_sync: false }, DISCO);
-    reprova(&FabricaUmbu { sem_sync: true }, DISCO);
+    aprova(&FabricaUmbu { sem_sync: false, com_senha: false }, DISCO);
+    aprova(&FabricaUmbu { sem_sync: false, com_senha: true }, DISCO);
+    reprova(&FabricaUmbu { sem_sync: true, com_senha: false }, DISCO);
 }

@@ -186,7 +186,7 @@ fn erros_ajudam() {
     assert!(falha(&mut b, "SELECT nome\nFROM sensor WHERE").contains("linha 2"));
     assert!(falha(&mut b, "SELECT cor FROM sensor").contains("cor não existe"));
     assert!(falha(&mut b, "SELECT 1 FROM (s:sensor)-[alimenta]->(m)").contains("dois-pontos"));
-    assert!(falha(&mut b, "CREATE TABLE x (a INT REFERENCES sensor(id))").contains("CREATE EDGE"));
+    assert!(falha(&mut b, "CREATE TABLE x (a INT GENERATED ALWAYS AS (1))").contains("calculada"));
     assert!(matches!(b.executar("SELECT ?", &Params::default()), Err(Erro::Sql(m)) if m.contains("parâmetro 1")));
     // Entradas hostis não podem derrubar o programa.
     for s in ["(", "SELECT ((((", "'", "SELECT 'é", "x'", "SELECT 1e999", "{", "SELECT a[99999999999999999999]", "/*", "SELECT -", "é", "$", "SELECT 1;;;;"] {
@@ -258,7 +258,9 @@ fn arquivo_trava_e_reabre() {
         for i in 0..700 {
             b.script(&format!("INSERT INTO t (x) VALUES ('linha {i}')")).unwrap();
         }
-        assert!(matches!(Banco::abrir(&p), Err(Erro::EmUso(_))));
+        // Outra conexão do mesmo programa enxerga o que foi confirmado.
+        let mut c = Banco::abrir(&p).unwrap();
+        assert_eq!(q(&mut c, "SELECT count(*) FROM t"), "700");
     }
     let antes = std::fs::metadata(&p).unwrap().len();
     {

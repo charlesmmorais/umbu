@@ -4,7 +4,7 @@ use serde_json::{json, Map, Value as Json};
 use std::io::{self, BufRead, IsTerminal, Read, Write};
 use std::process::ExitCode;
 use std::time::Instant;
-use umbu::{Banco, Params, Resultado, Valor};
+use umbu::{Banco, Erro, Opcoes, Params, Resultado, SenhaCopia, Valor};
 
 const USO: &str = "\
 Umbu: banco de dados embarcado com SQL, documentos e grafos
@@ -15,10 +15,15 @@ Uso:
   umbu banco.umbu < comandos.sql  executa um arquivo
 
 Opções:
-  --json      resultado em JSON, uma linha por registro
-  --csv       resultado em CSV
-  --versao    mostra a versão
-  --ajuda     mostra este texto";
+  --senha        pede a senha do banco; em um banco novo, cria com senha
+  --so-leitura   abre sem permitir mudanças
+  --json         resultado em JSON, uma linha por registro
+  --csv          resultado em CSV
+  --versao       mostra a versão
+  --ajuda        mostra este texto
+
+Em programas, a senha pode vir da variável de ambiente UMBU_SENHA. Ela não é
+aceita como argumento, porque ficaria visível na lista de processos.";
 
 const AJUDA: &str = "\
 Termine cada comando com ponto e vírgula.
@@ -28,6 +33,10 @@ Termine cada comando com ponto e vírgula.
   .historico                    últimos commits, para usar com AS OF COMMIT
   .verificar                    confere o arquivo inteiro
   .compactar                    devolve espaço ao disco e descarta o histórico
+  .copiar copia.umbu            cópia de segurança, com a mesma senha
+  .copiar copia.umbu com-senha  cópia com senha nova
+  .copiar copia.umbu sem-senha  cópia sem senha
+  .senha                        troca a senha
   .modo tabela|json|csv         forma do resultado
   .ler comandos.sql             executa um arquivo
   .importar dados.csv tabela    carrega um CSV com cabeçalho
@@ -149,7 +158,7 @@ fn importar(b: &mut Banco, arquivo: &str, tabela: &str) -> Result<usize, String>
     if let Some(i) = linhas.iter().position(|l| l.len() != cab.len()) {
         return Err(format!("o registro {} tem {} campos, mas o cabeçalho tem {}", i + 1, linhas[i].len(), cab.len()));
     }
-    let existente = b.catalogo().tabelas.get(&tabela.to_lowercase()).cloned();
+    let existente = b.catalogo().map_err(|e| e.to_string())?.tabelas.get(&tabela.to_lowercase()).cloned();
     // Número com zero à esquerda é código (CEP, CPF), não número.
     let codigo = |s: &str| s.len() > 1 && s.trim_start_matches('-').starts_with('0') && !s.contains('.');
     let tipos: Vec<&str> = match &existente {
@@ -203,6 +212,20 @@ fn importar(b: &mut Banco, arquivo: &str, tabela: &str) -> Result<usize, String>
     })
 }
 
+fn pedir(texto: &str) -> Result<String, String> {
+    rpassword::prompt_password(texto).map_err(|e| format!("não foi possível ler a senha: {e}"))
+}
+fn senha_nova() -> Result<String, String> {
+    if let Ok(s) = std::env::var("UMBU_SENHA_NOVA") {
+        return Ok(s);
+    }
+    let a = pedir("Senha nova: ")?;
+    if a != pedir("Repita a senha: ")? {
+        return Err("as senhas não são iguais".into());
+    }
+    Ok(a)
+}
+
 struct Terminal {
     b: Banco,
     modo: Modo,
@@ -236,7 +259,7 @@ impl Terminal {
             ".sair" | ".quit" | ".exit" => return Ok(false),
             ".ajuda" | ".help" => println!("{AJUDA}"),
             ".tabelas" | ".tables" => {
-                let c = self.b.catalogo().clone();
+                let c = self.b.catalogo().map_err(|e| e.to_string())?;
                 let nomes = c.tabelas.values().map(|t| (&t.nome, "tabela")).chain(c.arestas.values().map(|a| (&a.nome, "aresta")));
                 let mut r = Resultado { colunas: ["nome", "tipo", "registros"].map(String::from).to_vec(), ..Default::default() };
                 for (n, t) in nomes {
@@ -245,7 +268,7 @@ impl Terminal {
                 }
                 let _ = mostrar(&r, self.modo, &mut io::stdout().lock());
             }
-            ".esquema" | ".schema" => self.b.esquema().iter().for_each(|l| println!("{l}")),
+            ".esquema" | ".schema" => self.b.esquema().map_err(|e| e.to_string())?.iter().for_each(|l| println!("{l}")),
             ".historico" | ".histórico" => {
                 let h = self.b.historico(20).map_err(|e| e.to_string())?;
                 let linhas = h.into_iter().map(|(n, d)| vec![Valor::Int(n as i64), Valor::Texto(d)]).collect();
@@ -254,6 +277,32 @@ impl Terminal {
             }
             ".verificar" => self.sql("CHECK")?,
             ".compactar" => self.sql("COMPACT")?,
+            ".copiar" | ".backup" => {
+                let resto = l[p[0].len()..].trim();
+                let (destino, tipo) = match resto.rsplit_once(char::is_whitespace) {
+                    Some((d, m @ ("com-senha" | "sem-senha"))) => (d, m),
+                    _ => (resto, ""),
+                };
+                let destino = destino.trim().trim_matches('"');
+                if destino.is_empty() {
+                    return Err("use .copiar arquivo.umbu".into());
+                }
+                let nova = if tipo == "com-senha" { senha_nova()? } else { String::new() };
+                let senha = match tipo {
+                    "com-senha" => SenhaCopia::Nova(&nova),
+                    "sem-senha" => SenhaCopia::Nenhuma,
+                    _ => SenhaCopia::Mesma,
+                };
+                self.b.copiar(destino.as_ref(), senha).map_err(|e| e.to_string())?;
+                println!("cópia gravada em {destino}");
+            }
+            ".senha" => {
+                if !self.b.tem_senha() {
+                    return Err("este banco não tem senha; use .copiar novo.umbu com-senha".into());
+                }
+                self.b.trocar_senha(&senha_nova()?).map_err(|e| e.to_string())?;
+                println!("senha trocada");
+            }
             ".modo" | ".mode" => {
                 self.modo = match p.get(1) {
                     Some(&"tabela") => Modo::Tabela,
@@ -322,10 +371,13 @@ impl Terminal {
 
 fn main() -> ExitCode {
     let (mut modo, mut soltos) = (Modo::Tabela, vec![]);
+    let (mut o, mut com_senha) = (Opcoes { senha: std::env::var("UMBU_SENHA").ok(), ..Default::default() }, false);
     for a in std::env::args().skip(1) {
         match a.as_str() {
             "--json" => modo = Modo::Json,
             "--csv" => modo = Modo::Csv,
+            "--senha" => com_senha = true,
+            "--so-leitura" => o.so_leitura = true,
             "--versao" | "--version" | "-V" => {
                 println!("umbu {}", env!("CARGO_PKG_VERSION"));
                 return ExitCode::SUCCESS;
@@ -333,6 +385,10 @@ fn main() -> ExitCode {
             "--ajuda" | "--help" | "-h" | "/?" => {
                 println!("{USO}");
                 return ExitCode::SUCCESS;
+            }
+            x if x.starts_with("--") && soltos.is_empty() => {
+                eprintln!("erro: a opção {} não existe; veja --ajuda", x.split('=').next().unwrap());
+                return ExitCode::FAILURE;
             }
             _ => soltos.push(a),
         }
@@ -348,17 +404,34 @@ fn main() -> ExitCode {
             if !l.trim().is_empty() {
                 let n = l.trim().trim_matches('"');
                 let n = if n.contains('.') { n.to_string() } else { format!("{n}.umbu") };
-                return rodar(&n, modo, &[]);
+                return rodar(&n, modo, &[], o, com_senha);
             }
         }
         return ExitCode::SUCCESS;
     };
-    rodar(&arquivo, modo, &soltos[1..])
+    rodar(&arquivo, modo, &soltos[1..], o, com_senha)
 }
 
-fn rodar(arquivo: &str, modo: Modo, comandos: &[String]) -> ExitCode {
-    let b = if arquivo == ":memory:" { Banco::em_memoria() } else { Banco::abrir(arquivo) };
-    let b = match b {
+fn abrir(arquivo: &str, mut o: Opcoes, com_senha: bool) -> Result<Banco, String> {
+    if arquivo == ":memory:" {
+        return Banco::em_memoria().map_err(|e| e.to_string());
+    }
+    if com_senha && o.senha.is_none() {
+        let novo = std::fs::metadata(arquivo).map_or(true, |m| m.len() == 0);
+        o.senha = Some(if novo { senha_nova()? } else { pedir("Senha: ")? });
+    }
+    match Banco::abrir_com(arquivo, &o) {
+        Err(Erro::Senha(_)) if o.senha.is_none() && io::stdin().is_terminal() => {
+            o.senha = Some(pedir("Senha: ")?);
+            Banco::abrir_com(arquivo, &o)
+        }
+        r => r,
+    }
+    .map_err(|e| e.to_string())
+}
+
+fn rodar(arquivo: &str, modo: Modo, comandos: &[String], o: Opcoes, com_senha: bool) -> ExitCode {
+    let b = match abrir(arquivo, o, com_senha) {
         Ok(b) => b,
         Err(e) => {
             eprintln!("erro: {e}");

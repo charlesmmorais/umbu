@@ -5,7 +5,7 @@ use crate::erro::{Erro, Res};
 use crate::expr::{calcular, de_data, seguir, Ctx, Env, Linha, Params, ID};
 use crate::motor::{Motor, Raiz};
 use crate::sql::*;
-use crate::valor::{depois, Valor};
+use crate::valor::{depois, Tipo, Valor};
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
@@ -22,11 +22,19 @@ pub enum Fontes {
     Linhas(Arc<Vec<Arc<Linha>>>),
 }
 
+/// Tipo da coluna e se ela é NOCASE. Diz como comparar.
+type Meta = (Option<Tipo>, bool);
+
 #[derive(Clone)]
-struct Fonte {
+pub struct Fonte {
     apelido: String,
     colunas: Vec<String>,
+    metas: Vec<Meta>,
     origem: Fontes,
+    /// Colunas unidas por USING: sem o nome da tabela, vale a da esquerda.
+    unidas: Vec<usize>,
+    /// Só é vista com o nome, como `excluded.coluna`.
+    so_com_nome: bool,
 }
 
 enum Acesso {
@@ -64,7 +72,7 @@ struct Etapa {
 }
 
 pub struct Plano {
-    fontes: Vec<Fonte>,
+    fontes: Arc<Vec<Fonte>>,
     etapas: Vec<Etapa>,
     /// Condições sem nenhuma coluna.
     gerais: Vec<Expr>,
@@ -78,6 +86,12 @@ pub struct Leitura<'a> {
     pub cat: Arc<Catalogo>,
     pub params: &'a Params,
     pub agora: i64,
+    /// Consultas de fora, da mais externa para a mais próxima, com a linha atual de cada uma.
+    pub pais: Vec<(Arc<Vec<Fonte>>, Env)>,
+    /// Só descobre colunas e dependências, sem ler linhas.
+    pub sonda: bool,
+    /// Fontes de fora que foram usadas: nível e posição.
+    pub usadas: RefCell<HashSet<(usize, usize)>>,
 }
 
 type Passa<'x> = dyn FnMut(&Env) -> Res<ControlFlow<()>> + 'x;
@@ -130,6 +144,7 @@ pub fn ler_vals(b: &[u8], n: usize) -> Res<Vec<Valor>> {
 fn filhos(e: &mut Expr, f: &mut dyn FnMut(&mut Expr) -> Res<()>) -> Res<()> {
     match e {
         Expr::Nao(a) | Expr::Menos(a) | Expr::EhNulo(a, _) | Expr::Converte(a, _) | Expr::EmConsulta(a, ..) => f(a),
+        Expr::SemCaixa(a) | Expr::Ajusta(a, _) | Expr::Dependente(_, Uso::Em(a, _), _) => f(a),
         Expr::Bin(_, a, b) | Expr::Como(a, b, _) => {
             f(a)?;
             f(b)
@@ -162,6 +177,9 @@ fn refs(e: &Expr) -> HashSet<usize> {
         if let Expr::Ref(f, ..) = e {
             s.insert(*f);
         }
+        if let Expr::Dependente(_, _, f) = e {
+            s.extend(f.iter().copied());
+        }
         let _ = filhos(e, &mut |x| {
             ir(x, s);
             Ok(())
@@ -171,6 +189,152 @@ fn refs(e: &Expr) -> HashSet<usize> {
     ir(&mut e.clone(), &mut s);
     s
 }
+
+// ---------- comparação ----------
+
+/// Tipo e NOCASE da expressão; o segundo é `None` quando ela não é coluna.
+fn meta(e: &Expr, fontes: &[Fonte]) -> (Option<Tipo>, Option<bool>) {
+    match e {
+        Expr::Ref(f, c, p) if p.is_empty() => match fontes.get(*f) {
+            Some(x) if *c == ID => (if let Fontes::Tabela(t) = &x.origem { Some(t.tipo_id()) } else { None }, None),
+            Some(x) => x.metas.get(*c).map_or((None, None), |m| (m.0, Some(m.1))),
+            None => (None, None),
+        },
+        Expr::SemCaixa(a) => (meta(a, fontes).0, Some(true)),
+        Expr::Converte(_, t) => (Some(*t), None),
+        _ => (None, None),
+    }
+}
+fn sem_caixa(e: &mut Expr) {
+    match e {
+        Expr::SemCaixa(_) => {}
+        Expr::Lit(v) => *v = std::mem::replace(v, Valor::Nulo).sem_caixa(),
+        _ => *e = Expr::SemCaixa(Box::new(std::mem::replace(e, Expr::ContaTudo))),
+    }
+}
+fn com_caixa(e: &mut Expr) {
+    if let Expr::SemCaixa(a) = e {
+        *e = std::mem::replace(a, Expr::ContaTudo);
+    }
+}
+fn ajusta(e: &mut Expr, t: Tipo) {
+    match e {
+        Expr::Lit(v) => *v = std::mem::replace(v, Valor::Nulo).comparar_como(t),
+        _ => *e = Expr::Ajusta(Box::new(std::mem::replace(e, Expr::ContaTudo)), t),
+    }
+}
+fn numero(t: Option<Tipo>) -> bool {
+    matches!(t, Some(Tipo::Int | Tipo::Real))
+}
+
+/// Aplica às comparações as regras de tipo e de NOCASE das colunas, como no SQLite.
+fn comparar(e: &mut Expr, fontes: &[Fonte]) {
+    let igualar = |a: &mut Expr, outros: Vec<&mut Expr>| {
+        let (ta, ca) = meta(a, fontes);
+        let mut alguma = ca == Some(true);
+        let mut lista = vec![];
+        for b in outros {
+            let (tb, cb) = meta(b, fontes);
+            alguma |= matches!(b, Expr::SemCaixa(_)) || (ca.is_none() && cb == Some(true));
+            if numero(ta) && !numero(tb) {
+                ajusta(b, Tipo::Real);
+            } else if ta == Some(Tipo::Texto) && tb.is_none() {
+                ajusta(b, Tipo::Texto);
+            }
+            lista.push((b, tb));
+        }
+        if let [(_, tb)] = lista[..] {
+            if numero(tb) && !numero(ta) {
+                ajusta(a, Tipo::Real);
+            } else if tb == Some(Tipo::Texto) && ta.is_none() {
+                ajusta(a, Tipo::Texto);
+            }
+        }
+        if alguma {
+            sem_caixa(a);
+            lista.into_iter().for_each(|b| sem_caixa(b.0));
+        }
+    };
+    match e {
+        Expr::Bin(Op::Igual | Op::Difere | Op::Menor | Op::MenorIgual | Op::Maior | Op::MaiorIgual, a, b) => igualar(a, vec![b]),
+        Expr::Em(a, l, _) => igualar(a, l.iter_mut().collect()),
+        Expr::Entre(a, x, y, _) => igualar(a, vec![x, y]),
+        Expr::Caso(Some(b), l, _) => igualar(b, l.iter_mut().map(|x| &mut x.0).collect()),
+        Expr::SemCaixa(_) => {}
+        // Fora de comparação, COLLATE não muda o valor.
+        e => drop(filhos(e, &mut |x| {
+            com_caixa(x);
+            Ok(())
+        })),
+    }
+}
+
+/// Liga uma expressão às colunas da própria linha; é o caso de CHECK e de índice parcial.
+pub fn ligar_linha(t: &Tabela, mut e: Expr) -> Res<Expr> {
+    fn ir(e: &mut Expr, f: &[Fonte]) -> Res<()> {
+        match e {
+            Expr::Nome(p) => {
+                *e = resolver(p, f)?;
+                return Ok(());
+            }
+            Expr::Param(_) | Expr::Consulta(_) | Expr::Existe(_) | Expr::EmConsulta(..) | Expr::ContaTudo => {
+                return erro("esta condição não aceita parâmetro nem consulta");
+            }
+            e if eh_agregacao(e) => return erro("esta condição não aceita agregação"),
+            _ => {}
+        }
+        filhos(e, &mut |x| ir(x, f))?;
+        comparar(e, f);
+        Ok(())
+    }
+    ir(&mut e, &[fonte_de(Arc::new(t.clone()), None)])?;
+    com_caixa(&mut e);
+    Ok(e)
+}
+/// Se a linha atende a uma expressão feita por `ligar_linha`; `None` é nulo.
+pub fn atende(e: &Expr, l: &Arc<Linha>) -> Res<Option<bool>> {
+    let c = Ctx { params: &Params::default(), agg: &[], agora: crate::motor::agora_ms(), sub: None };
+    Ok(calcular(e, &vec![Some(l.clone())], &c)?.verdade())
+}
+
+fn fonte_de(t: Arc<Tabela>, apelido: Option<&String>) -> Fonte {
+    Fonte {
+        apelido: apelido.unwrap_or(&t.nome).clone(),
+        colunas: t.colunas.iter().map(|c| c.nome.clone()).collect(),
+        metas: t.colunas.iter().map(|c| (Some(c.tipo), c.sem_caixa)).collect(),
+        origem: Fontes::Tabela(t),
+        unidas: vec![],
+        so_com_nome: false,
+    }
+}
+
+fn resolver(p: &[Passo], fontes: &[Fonte]) -> Res<Expr> {
+    let Passo::Campo(a) = &p[0] else { unreachable!() };
+    let coluna = |f: &Fonte, n: &str| {
+        let c = f.colunas.iter().position(|c| min(c) == min(n));
+        c.or_else(|| (min(n) == "rowid" && !matches!(f.origem, Fontes::Linhas(_))).then_some(ID))
+    };
+    let mut achou: Option<Expr> = None;
+    if let Some(Passo::Campo(b)) = p.get(1) {
+        if let Some(i) = fontes.iter().position(|f| min(&f.apelido) == min(a)) {
+            match coluna(&fontes[i], b) {
+                Some(c) => return Ok(Expr::Ref(i, c, p[2..].to_vec())),
+                None if !fontes.iter().any(|f| coluna(f, a).is_some()) => return erro(format!("{a} não tem a coluna {b}")),
+                None => {}
+            }
+        }
+    }
+    for (i, f) in fontes.iter().enumerate() {
+        if let Some(c) = coluna(f, a).filter(|c| !f.so_com_nome && !f.unidas.contains(c)) {
+            if achou.is_some() {
+                return erro(format!("a coluna {a} existe em mais de uma tabela; escreva tabela.{a}"));
+            }
+            achou = Some(Expr::Ref(i, c, p[1..].to_vec()));
+        }
+    }
+    achou.map_or_else(|| erro(format!("a coluna {a} não existe")), Ok)
+}
+
 
 fn partes(e: Expr, v: &mut Vec<Expr>) {
     match e {
@@ -221,15 +385,16 @@ struct Acumula {
 }
 
 impl Acumula {
-    fn por(&mut self, f: &str, distinto: bool, v: Valor) -> Res<()> {
+    /// `true` se este é o novo menor ou maior valor.
+    fn por(&mut self, f: &str, distinto: bool, v: Valor) -> Res<bool> {
         if v.nulo() {
-            return Ok(());
+            return Ok(false);
         }
         if distinto {
             let mut k = vec![];
             v.gravar(&mut k);
             if !self.vistos.insert(k) {
-                return Ok(());
+                return Ok(false);
             }
         }
         self.n += 1;
@@ -246,11 +411,12 @@ impl Acumula {
                 if troca {
                     self.valor = Some(v);
                 }
+                return Ok(troca);
             }
             "group_concat" => self.textos.push(v.texto()),
             _ => {}
         }
-        Ok(())
+        Ok(false)
     }
     fn fim(self, f: &str) -> Valor {
         match f {
@@ -270,17 +436,25 @@ impl Acumula {
 
 pub struct Saida {
     pub colunas: Vec<String>,
+    metas: Vec<Meta>,
     pub linhas: Vec<Vec<Valor>>,
 }
 
 impl<'a> Leitura<'a> {
-    fn ctx<'b>(&'b self, agg: &'b [Valor]) -> Ctx<'b> {
-        Ctx { params: self.params, agg, agora: self.agora }
+    pub fn nova(m: &'a Motor, raiz: Raiz, cat: Arc<Catalogo>, params: &'a Params, agora: i64) -> Self {
+        Leitura { m, raiz, cat, params, agora, pais: vec![], sonda: false, usadas: Default::default() }
+    }
+    fn ctx<'b>(&'b self, agg: &'b [Valor], fontes: &'b Arc<Vec<Fonte>>) -> Ctx<'b> {
+        Ctx { params: self.params, agg, agora: self.agora, sub: Some((self, fontes)) }
+    }
+    fn ctx_vazio(&self) -> Ctx<'_> {
+        Ctx { params: self.params, agg: &[], agora: self.agora, sub: None }
     }
     pub fn valor(&self, e: &Expr) -> Res<Valor> {
         let mut e = e.clone();
         self.ligar(&mut e, &[])?;
-        calcular(&e, &vec![], &self.ctx(&[]))
+        com_caixa(&mut e);
+        calcular(&e, &vec![], &self.ctx_vazio())
     }
 
     // ---------- leitura de linhas ----------
@@ -324,51 +498,137 @@ impl<'a> Leitura<'a> {
     // ---------- nomes ----------
 
     fn fonte(&self, nome: &str, apelido: &Option<String>) -> Res<Fonte> {
-        let (colunas, origem) = match self.cat.tabelas.get(&min(nome)) {
-            Some(t) => (t.colunas.iter().map(|c| c.nome.clone()).collect(), Fontes::Tabela(t.clone())),
-            None => {
-                let Ok(a) = self.cat.aresta(nome) else { return erro(format!("a tabela {nome} não existe")) };
-                (Self::cols_aresta(&a), Fontes::Aresta(a))
-            }
-        };
-        Ok(Fonte { apelido: apelido.clone().unwrap_or_else(|| nome.into()), colunas, origem })
+        if let Some(t) = self.cat.tabelas.get(&min(nome)) {
+            return Ok(fonte_de(t.clone(), apelido.as_ref().or(Some(&nome.to_string()))));
+        }
+        let Ok(a) = self.cat.aresta(nome) else { return erro(format!("a tabela {nome} não existe")) };
+        Ok(self.fonte_aresta(a, apelido.clone().unwrap_or_else(|| nome.into())))
+    }
+    fn fonte_aresta(&self, a: Arc<Aresta>, apelido: String) -> Fonte {
+        let ponta = |n: &String| (self.cat.tabelas.get(n).map(|t| t.tipo_id()), false);
+        let metas = [ponta(&a.de), ponta(&a.para)].into_iter().chain(a.colunas.iter().map(|c| (Some(c.tipo), c.sem_caixa))).collect();
+        Fonte { apelido, colunas: Self::cols_aresta(&a), metas, origem: Fontes::Aresta(a), unidas: vec![], so_com_nome: false }
     }
     fn cols_aresta(a: &Aresta) -> Vec<String> {
         ["origem".to_string(), "destino".to_string()].into_iter().chain(a.colunas.iter().map(|c| c.nome.clone())).collect()
     }
 
-    /// Troca nomes por referências e resolve consultas internas.
+    /// Troca nomes por referências, parâmetros por valores, e resolve consultas internas.
     fn ligar(&self, e: &mut Expr, fontes: &[Fonte]) -> Res<()> {
         match e {
-            Expr::Nome(p) => {
-                *e = Self::resolver(p, fontes)?;
-                return Ok(());
-            }
-            Expr::Consulta(q) => {
-                let r = self.consultar(q)?;
-                if r.colunas.len() != 1 {
-                    return erro("a consulta entre parênteses precisa devolver uma coluna");
-                }
-                *e = Expr::Lit(r.linhas.into_iter().next().map_or(Valor::Nulo, |mut l| l.remove(0)));
-                return Ok(());
-            }
+            Expr::Nome(p) => *e = self.nome(p, fontes)?,
+            Expr::Param(_) => *e = Expr::Lit(calcular(e, &vec![], &self.ctx_vazio())?),
+            Expr::Consulta(q) => *e = self.interna(q, Uso::Valor, fontes)?,
+            Expr::Existe(q) => *e = self.interna(q, Uso::Existe, fontes)?,
             Expr::EmConsulta(a, q, nao) => {
-                let r = self.consultar(q)?;
-                if r.colunas.len() != 1 {
-                    return erro("IN (SELECT ...) precisa devolver uma coluna");
+                self.ligar(a, fontes)?;
+                *e = self.interna(q, Uso::Em(a.clone(), *nao), fontes)?;
+                if matches!(e, Expr::Em(..)) {
+                    comparar(e, fontes);
                 }
-                let l = r.linhas.into_iter().map(|mut l| Expr::Lit(l.remove(0))).collect();
-                *e = Expr::Em(a.clone(), l, *nao);
             }
-            _ => {}
+            _ => {
+                filhos(e, &mut |x| self.ligar(x, fontes))?;
+                comparar(e, fontes);
+            }
         }
-        filhos(e, &mut |x| self.ligar(x, fontes))
+        Ok(())
+    }
+
+    /// Procura o nome nesta consulta e, se não achar, nas de fora.
+    fn nome(&self, p: &[Passo], fontes: &[Fonte]) -> Res<Expr> {
+        let r = resolver(p, fontes);
+        // `x.y` em que x é coluna daqui, mas não DOC, só pode ser a tabela x de fora.
+        let campo = |f: usize, c: usize| !matches!(fontes[f].metas.get(c), Some((Some(t), _)) if *t != Tipo::Doc);
+        let serve = match &r {
+            Ok(Expr::Ref(f, c, resto)) => resto.is_empty() || campo(*f, *c),
+            _ => false,
+        };
+        if serve {
+            return r;
+        }
+        for (i, (f, env)) in self.pais.iter().enumerate().rev() {
+            if let Ok(x @ Expr::Ref(..)) = resolver(p, f) {
+                let Expr::Ref(slot, ..) = x else { unreachable!() };
+                self.usadas.borrow_mut().insert((i, slot));
+                let sem = meta(&x, f).1 == Some(true);
+                let v = Expr::Lit(calcular(&x, env, &self.ctx_vazio())?);
+                return Ok(if sem { Expr::SemCaixa(Box::new(v)) } else { v });
+            }
+        }
+        r
+    }
+
+    fn filha(&self, fontes: Arc<Vec<Fonte>>, env: Env, sonda: bool) -> Leitura<'a> {
+        let mut pais = self.pais.clone();
+        pais.push((fontes, env));
+        Leitura { pais, sonda, ..Leitura::nova(self.m, self.raiz.clone(), self.cat.clone(), self.params, self.agora) }
+    }
+
+    /// Consulta dentro de expressão. Se não depende da linha de fora, roda já, uma vez só.
+    fn interna(&self, q: &Select, uso: Uso, fontes: &[Fonte]) -> Res<Expr> {
+        let mut daqui = vec![];
+        if self.sonda || !fontes.is_empty() {
+            let s = self.filha(Arc::new(fontes.to_vec()), vec![None; fontes.len()], true);
+            let n = s.consultar(q)?.colunas.len();
+            if n != 1 && uso != Uso::Existe {
+                return erro("a consulta entre parênteses precisa devolver uma coluna");
+            }
+            for (nivel, slot) in s.usadas.into_inner() {
+                if nivel == self.pais.len() {
+                    daqui.push(slot);
+                } else {
+                    self.usadas.borrow_mut().insert((nivel, slot));
+                }
+            }
+        }
+        if !daqui.is_empty() {
+            return Ok(Expr::Dependente(Box::new(q.clone()), uso, daqui));
+        }
+        Ok(match uso {
+            _ if self.sonda => match uso {
+                Uso::Em(a, nao) => Expr::Em(a, vec![], nao),
+                _ => Expr::Lit(Valor::Nulo),
+            },
+            Uso::Valor => Expr::Lit(self.um_valor(q)?),
+            Uso::Existe => Expr::Lit(Valor::Bool(self.tem_linha(q)?)),
+            Uso::Em(a, nao) => Expr::Em(a, self.uma_coluna(q)?.into_iter().map(Expr::Lit).collect(), nao),
+        })
+    }
+    fn uma_coluna(&self, q: &Select) -> Res<Vec<Valor>> {
+        let r = self.consultar(q)?;
+        if r.colunas.len() != 1 {
+            return erro("a consulta entre parênteses precisa devolver uma coluna");
+        }
+        Ok(r.linhas.into_iter().map(|mut l| l.remove(0)).collect())
+    }
+    fn um_valor(&self, q: &Select) -> Res<Valor> {
+        Ok(self.uma_coluna(q)?.into_iter().next().unwrap_or(Valor::Nulo))
+    }
+    fn tem_linha(&self, q: &Select) -> Res<bool> {
+        let mut q = q.clone();
+        q.limite.get_or_insert(Expr::Lit(Valor::Int(1)));
+        Ok(!self.consultar(&q)?.linhas.is_empty())
+    }
+    /// Valor de uma consulta interna para a linha de fora em `env`.
+    pub fn dependente(&self, q: &Select, uso: &Uso, env: &Env, fontes: &Arc<Vec<Fonte>>, c: &Ctx) -> Res<Valor> {
+        self.m.vigiar()?;
+        let l = self.filha(fontes.clone(), env.clone(), false);
+        match uso {
+            Uso::Valor => l.um_valor(q),
+            Uso::Existe => l.tem_linha(q).map(Valor::Bool),
+            Uso::Em(a, nao) => {
+                let mut e = Expr::Em(a.clone(), l.uma_coluna(q)?.into_iter().map(Expr::Lit).collect(), *nao);
+                comparar(&mut e, fontes);
+                calcular(&e, env, c)
+            }
+        }
     }
 
     /// Troca os nomes que não são coluna pelo que o apelido significa.
     fn trocar(&self, e: &mut Expr, fontes: &[Fonte], troca: &dyn Fn(&Expr) -> Expr) {
         if let Expr::Nome(p) = e {
-            if Self::resolver(p, fontes).is_err() {
+            if resolver(p, fontes).is_err() {
                 *e = troca(e);
             }
             return;
@@ -377,33 +637,6 @@ impl<'a> Leitura<'a> {
             self.trocar(x, fontes, troca);
             Ok(())
         });
-    }
-
-    fn resolver(p: &[Passo], fontes: &[Fonte]) -> Res<Expr> {
-        let Passo::Campo(a) = &p[0] else { unreachable!() };
-        let coluna = |f: &Fonte, n: &str| {
-            let c = f.colunas.iter().position(|c| min(c) == min(n));
-            c.or_else(|| (min(n) == "rowid" && !matches!(f.origem, Fontes::Linhas(_))).then_some(ID))
-        };
-        let mut achou: Option<Expr> = None;
-        if let Some(Passo::Campo(b)) = p.get(1) {
-            if let Some(i) = fontes.iter().position(|f| min(&f.apelido) == min(a)) {
-                match coluna(&fontes[i], b) {
-                    Some(c) => return Ok(Expr::Ref(i, c, p[2..].to_vec())),
-                    None if !fontes.iter().any(|f| coluna(f, a).is_some()) => return erro(format!("{a} não tem a coluna {b}")),
-                    None => {}
-                }
-            }
-        }
-        for (i, f) in fontes.iter().enumerate() {
-            if let Some(c) = coluna(f, a) {
-                if achou.is_some() {
-                    return erro(format!("a coluna {a} existe em mais de uma tabela; escreva tabela.{a}"));
-                }
-                achou = Some(Expr::Ref(i, c, p[1..].to_vec()));
-            }
-        }
-        achou.map_or_else(|| erro(format!("a coluna {a} não existe")), Ok)
     }
 
     // ---------- plano ----------
@@ -415,15 +648,28 @@ impl<'a> Leitura<'a> {
         let mut soltas = vec![];
         for d in de {
             match d {
-                De::Tabela { nome, apelido, esquerda, on } => {
-                    fontes.push(self.fonte(nome, apelido)?);
+                De::Tabela { nome, apelido, esquerda, on, usando } => {
+                    let mut f = self.fonte(nome, apelido)?;
+                    let mut on = on.clone();
+                    for n in usando {
+                        let Some(c) = f.colunas.iter().position(|c| min(c) == min(n)) else { return erro(format!("{nome} não tem a coluna {n}")) };
+                        let antes = Box::new(resolver(&[Passo::Campo(n.clone())], &fontes)?);
+                        let igual = Expr::Bin(Op::Igual, antes, Box::new(Expr::Ref(fontes.len(), c, vec![])));
+                        on = Some(match on {
+                            Some(o) => Expr::Bin(Op::E, Box::new(o), Box::new(igual)),
+                            None => igual,
+                        });
+                        f.unidas.push(c);
+                    }
+                    fontes.push(f);
                     passos.push((fontes.len() - 1, None, *esquerda, if *esquerda { on.clone() } else { None }));
-                    soltas.extend(on.clone().filter(|_| !esquerda));
+                    soltas.extend(on.filter(|_| !esquerda));
                 }
                 De::Consulta { q, apelido, esquerda, on } => {
                     let r = self.consultar(q)?;
                     let l = r.linhas.into_iter().map(|vals| Arc::new(Linha { id: Valor::Nulo, vals })).collect();
-                    fontes.push(Fonte { apelido: apelido.clone(), colunas: r.colunas, origem: Fontes::Linhas(Arc::new(l)) });
+                    let origem = Fontes::Linhas(Arc::new(l));
+                    fontes.push(Fonte { apelido: apelido.clone(), colunas: r.colunas, metas: r.metas, origem, unidas: vec![], so_com_nome: false });
                     passos.push((fontes.len() - 1, None, *esquerda, if *esquerda { on.clone() } else { None }));
                     soltas.extend(on.clone().filter(|_| !esquerda));
                 }
@@ -466,7 +712,7 @@ impl<'a> Leitura<'a> {
             let acesso = if salto.is_some() { Acesso::Tudo } else { self.acesso(&fontes[slot], slot, &filtros, &antes) };
             etapas.push(Etapa { slot, salto, acesso, filtros, esquerda, depois });
         }
-        Ok(Plano { fontes, etapas, gerais, reverso: false })
+        Ok(Plano { fontes: Arc::new(fontes), etapas, gerais, reverso: false })
     }
 
     fn caminho(
@@ -512,7 +758,7 @@ impl<'a> Leitura<'a> {
         }
         for (i, a) in arestas.iter().enumerate() {
             let nome = setas[i].0.nome.clone().unwrap_or_else(|| format!("#{}", base + pontas.len() + i));
-            fontes.push(Fonte { apelido: nome, colunas: Self::cols_aresta(a), origem: Fontes::Aresta(a.clone()) });
+            fontes.push(self.fonte_aresta(a.clone(), nome));
         }
         // Começa pela ponta que o WHERE já identifica, para não ler a tabela toda.
         let fim = pontas.len() - 1;
@@ -546,8 +792,17 @@ impl<'a> Leitura<'a> {
     /// Escolhe como achar as linhas: chave, índice, tabela em memória ou leitura completa.
     fn acesso(&self, f: &Fonte, slot: usize, conds: &[Expr], antes: &HashSet<usize>) -> Acesso {
         // Valores que a coluna precisa ter: `coluna = x` ou `coluna IN (...)`.
-        let iguais = |col: usize, cam: &[Passo]| -> Option<Vec<Expr>> {
-            let eh = |e: &Expr| matches!(e, Expr::Ref(s, c, p) if *s == slot && *c == col && p == cam);
+        // Em coluna NOCASE o índice guarda minúsculas, e só serve à comparação feita assim.
+        let esta = |e: &Expr, col: usize, cam: &[Passo], sem: bool| {
+            let e = match e {
+                Expr::SemCaixa(e) if sem => e,
+                e if !sem => e,
+                _ => return false,
+            };
+            matches!(e, Expr::Ref(s, c, p) if *s == slot && *c == col && p == cam)
+        };
+        let iguais = |col: usize, cam: &[Passo], sem: bool| -> Option<Vec<Expr>> {
+            let eh = |e: &Expr| esta(e, col, cam, sem);
             let fora = |e: &Expr| refs(e).is_subset(antes);
             conds.iter().find_map(|e| match e {
                 Expr::Bin(Op::Igual, a, b) if eh(a) && fora(b) => Some(vec![(**b).clone()]),
@@ -556,8 +811,8 @@ impl<'a> Leitura<'a> {
                 _ => None,
             })
         };
-        let faixa = |col: usize, cam: &[Passo]| {
-            let eh = |e: &Expr| matches!(e, Expr::Ref(s, c, p) if *s == slot && *c == col && p == cam);
+        let faixa = |col: usize, cam: &[Passo], sem: bool| {
+            let eh = |e: &Expr| esta(e, col, cam, sem);
             let fora = |e: &Expr| refs(e).is_subset(antes);
             let (mut de, mut ate) = (None, None);
             for e in conds {
@@ -587,12 +842,13 @@ impl<'a> Leitura<'a> {
         match &f.origem {
             Fontes::Tabela(t) => {
                 let pk = t.pk.unwrap_or(ID);
-                if let Some(v) = iguais(pk, &[]).or_else(|| iguais(ID, &[])) {
+                if let Some(v) = iguais(pk, &[], false).or_else(|| iguais(ID, &[], false)) {
                     return Acesso::Id(v);
                 }
                 let mut melhor: Option<(Arc<Indice>, Vec<Vec<Expr>>)> = None;
-                for i in self.cat.indices_de(t) {
-                    let v: Vec<_> = i.campos.iter().map_while(|(c, p)| iguais(*c, p)).collect();
+                let uteis = || self.cat.indices_de(t).filter(|i| i.onde.is_none());
+                for i in uteis() {
+                    let v: Vec<_> = i.campos.iter().zip(&i.sem_caixa).map_while(|((c, p), s)| iguais(*c, p, *s)).collect();
                     if !v.is_empty() && melhor.as_ref().map_or(true, |m| v.len() > m.1.len()) {
                         melhor = Some((i.clone(), v));
                     }
@@ -600,18 +856,18 @@ impl<'a> Leitura<'a> {
                 if let Some((i, v)) = melhor {
                     return Acesso::Indice(i, v);
                 }
-                if let Some((a, b)) = faixa(pk, &[]) {
+                if let Some((a, b)) = faixa(pk, &[], false) {
                     return Acesso::IdFaixa(a, b);
                 }
-                for i in self.cat.indices_de(t) {
-                    if let Some((a, b)) = faixa(i.campos[0].0, &i.campos[0].1) {
+                for i in uteis() {
+                    if let Some((a, b)) = faixa(i.campos[0].0, &i.campos[0].1, i.sem_caixa[0]) {
                         return Acesso::IndiceFaixa(i.clone(), a, b);
                     }
                 }
             }
             Fontes::Aresta(_) => {
                 for c in [0, 1] {
-                    if let Some(v) = iguais(c, &[]) {
+                    if let Some(v) = iguais(c, &[], false) {
                         return Acesso::Ponta(v, c == 0);
                     }
                 }
@@ -664,7 +920,7 @@ impl<'a> Leitura<'a> {
     // ---------- execução ----------
 
     fn rodar(&self, p: &Plano, passa: &mut Passa) -> Res<()> {
-        let c = self.ctx(&[]);
+        let c = self.ctx(&[], &p.fontes);
         let mut env: Env = vec![None; p.fontes.len()];
         for e in &p.gerais {
             if calcular(e, &env, &c)?.verdade() != Some(true) {
@@ -687,6 +943,7 @@ impl<'a> Leitura<'a> {
         let Some(e) = p.etapas.get(i) else { return passa(env) };
         let mut achou = false;
         let mut cada = |env: &mut Env, l: Arc<Linha>| -> Res<ControlFlow<()>> {
+            self.m.vigiar()?;
             env[e.slot] = Some(l);
             if !Self::aceita(&e.filtros, env, c)? {
                 return Ok(ControlFlow::Continue(()));
@@ -941,7 +1198,7 @@ impl<'a> Leitura<'a> {
 
     /// Linhas de uma tabela ou aresta que atendem à condição.
     pub fn achar(&self, nome: &str, onde: &Option<Expr>) -> Res<Vec<Arc<Linha>>> {
-        let de = [De::Tabela { nome: nome.into(), apelido: None, esquerda: false, on: None }];
+        let de = [De::Tabela { nome: nome.into(), apelido: None, esquerda: false, on: None, usando: vec![] }];
         let p = self.planejar(&de, onde)?;
         let mut v = vec![];
         self.rodar(&p, &mut |env| {
@@ -950,14 +1207,20 @@ impl<'a> Leitura<'a> {
         })?;
         Ok(v)
     }
-    /// Prepara uma expressão sobre uma única tabela.
-    pub fn ligar_em(&self, nome: &str, e: &Expr) -> Res<Expr> {
+    /// Fontes para calcular sobre uma linha e, em `ON CONFLICT`, sobre a que seria inserida.
+    pub fn fontes_de(&self, nome: &str, excluida: bool) -> Res<Arc<Vec<Fonte>>> {
+        let f = self.fonte(nome, &None)?;
+        let e = excluida.then(|| Fonte { apelido: "excluded".into(), so_com_nome: true, ..f.clone() });
+        Ok(Arc::new([f].into_iter().chain(e).collect()))
+    }
+    pub fn ligar_em(&self, fontes: &Arc<Vec<Fonte>>, e: &Expr) -> Res<Expr> {
         let mut e = e.clone();
-        self.ligar(&mut e, &[self.fonte(nome, &None)?])?;
+        self.ligar(&mut e, fontes)?;
+        com_caixa(&mut e);
         Ok(e)
     }
-    pub fn calcular_em(&self, e: &Expr, l: &Arc<Linha>) -> Res<Valor> {
-        calcular(e, &vec![Some(l.clone())], &self.ctx(&[]))
+    pub fn calcular_em(&self, e: &Expr, fontes: &Arc<Vec<Fonte>>, env: &Env) -> Res<Valor> {
+        calcular(e, env, &self.ctx(&[], fontes))
     }
 
     /// A mesma leitura, mas na versão pedida por `AS OF`.
@@ -976,14 +1239,32 @@ impl<'a> Leitura<'a> {
         let Some(c) = c else { return erro("essa versão não existe ou já saiu do histórico") };
         let raiz = self.m.raiz_de(&c);
         let cat = Arc::new(Catalogo::carregar(self.m, &raiz)?);
-        Ok(Leitura { m: self.m, raiz, cat, params: self.params, agora: self.agora })
+        let (pais, usadas) = (self.pais.clone(), RefCell::new(self.usadas.borrow().clone()));
+        Ok(Leitura { pais, usadas, sonda: self.sonda, ..Leitura::nova(self.m, raiz, cat, self.params, self.agora) })
     }
 
     pub fn consultar(&self, q: &Select) -> Res<Saida> {
-        match &q.as_of {
-            Some(a) => self.no_passado(a)?.select(q, false),
-            None => self.select(q, false),
+        let mut s = match &q.as_of {
+            Some(a) => {
+                let l = self.no_passado(a)?;
+                let s = l.select(q, false)?;
+                self.usadas.borrow_mut().extend(l.usadas.into_inner());
+                s
+            }
+            None => self.select(q, false)?,
+        };
+        for (tudo, q) in &q.uniao {
+            let o = self.consultar(q)?;
+            if o.colunas.len() != s.colunas.len() {
+                return erro("as consultas ligadas por UNION precisam ter o mesmo número de colunas");
+            }
+            s.linhas.extend(o.linhas);
+            if !tudo {
+                let mut vistas = HashSet::new();
+                s.linhas.retain(|l| vistas.insert(chave_de(l, &s.metas)));
+            }
         }
+        Ok(s)
     }
     pub fn explicar(&self, q: &Select) -> Res<Saida> {
         self.select(q, true)
@@ -994,11 +1275,6 @@ impl<'a> Leitura<'a> {
         let fontes = plano.fontes.clone();
         // Apelidos do SELECT valem em GROUP BY, HAVING e ORDER BY.
         let troca = |e: &Expr| -> Expr {
-            if let Expr::Lit(Valor::Int(n)) = e {
-                if let Some(Item::Expr(x, ..)) = (*n as usize).checked_sub(1).and_then(|i| q.itens.get(i)) {
-                    return x.clone();
-                }
-            }
             if let Expr::Nome(p) = e {
                 if let [Passo::Campo(n)] = &p[..] {
                     for i in &q.itens {
@@ -1049,22 +1325,55 @@ impl<'a> Leitura<'a> {
                 }
             }
         }
+        itens.iter_mut().for_each(com_caixa);
+        let metas: Vec<Meta> = itens.iter().map(|e| meta(e, &fontes)).map(|(t, s)| (t, s == Some(true))).collect();
+        // GROUP BY 2 e ORDER BY 2 são a segunda coluna do resultado.
+        let posicao = |e: &Expr| -> Res<Option<Expr>> {
+            let Expr::Lit(Valor::Int(n)) = e else { return Ok(None) };
+            match usize::try_from(*n - 1).ok().and_then(|i| itens.get(i)) {
+                Some(x) => Ok(Some(x.clone())),
+                None => erro(format!("o resultado não tem a coluna {n}")),
+            }
+        };
+        let por_caixa = |mut e: Expr| {
+            if meta(&e, &fontes).1 == Some(true) {
+                sem_caixa(&mut e);
+            }
+            e
+        };
         let prepara = |e: &Expr| -> Res<Expr> {
+            if let Some(x) = posicao(e)? {
+                return Ok(x);
+            }
             let mut x = e.clone();
-            if self.ligar(&mut x, &fontes).is_err() || matches!(e, Expr::Lit(_)) {
+            if self.ligar(&mut x, &fontes).is_err() {
                 x = troca(e);
                 self.trocar(&mut x, &fontes, &troca);
                 self.ligar(&mut x, &fontes)?;
             }
             Ok(x)
         };
-        let grupo = q.grupo.iter().map(prepara).collect::<Res<Vec<_>>>()?;
+        let grupo = q.grupo.iter().map(|e| prepara(e).map(por_caixa)).collect::<Res<Vec<_>>>()?;
         // Em ORDER BY, o apelido vem antes da coluna de mesmo nome.
         let mut ordem = vec![];
         for (e, d) in &q.ordem {
-            let mut x = troca(e);
-            self.ligar(&mut x, &fontes)?;
-            ordem.push((x, *d));
+            // O apelido pode estar dentro de COLLATE ou de uma conta.
+            let x = match (posicao(e)?, e) {
+                (Some(x), _) => x,
+                (_, Expr::SemCaixa(a)) => {
+                    let mut x = Expr::SemCaixa(Box::new(troca(a)));
+                    self.ligar(&mut x, &fontes)?;
+                    x
+                }
+                _ => {
+                    let mut x = troca(e);
+                    if self.ligar(&mut x, &fontes).is_err() {
+                        x = prepara(e)?;
+                    }
+                    x
+                }
+            };
+            ordem.push((por_caixa(x), *d));
         }
         let mut tendo = q.tendo.as_ref().map(prepara).transpose()?;
         let mut aggs = vec![];
@@ -1074,6 +1383,9 @@ impl<'a> Leitura<'a> {
         let agrega = !aggs.is_empty() || !grupo.is_empty();
         if tendo.is_some() && !agrega {
             return erro("HAVING precisa de GROUP BY ou de uma agregação");
+        }
+        if self.sonda {
+            return Ok(Saida { colunas, metas, linhas: vec![] });
         }
         let n = |e: &Option<Expr>, nome: &str| -> Res<Option<usize>> {
             let Some(e) = e else { return Ok(None) };
@@ -1104,7 +1416,7 @@ impl<'a> Leitura<'a> {
             if !ordem.is_empty() {
                 v.push("ordena em memória".into());
             }
-            return Ok(Saida { colunas: vec!["plano".into()], linhas: v.into_iter().map(|t| vec![Valor::Texto(t)]).collect() });
+            return Ok(Saida { colunas: vec!["plano".into()], metas: vec![(None, false)], linhas: v.into_iter().map(|t| vec![Valor::Texto(t)]).collect() });
         }
 
         let mut linhas: Vec<(Vec<Valor>, Vec<Valor>)> = vec![];
@@ -1119,7 +1431,7 @@ impl<'a> Leitura<'a> {
         };
         let mut vistas = HashSet::new();
         let mut por = |env: &Env, agg: &[Valor]| -> Res<ControlFlow<()>> {
-            let c = self.ctx(agg);
+            let c = self.ctx(agg, &fontes);
             if let Some(t) = &tendo {
                 if calcular(t, env, &c)?.verdade() != Some(true) {
                     return Ok(ControlFlow::Continue(()));
@@ -1130,11 +1442,7 @@ impl<'a> Leitura<'a> {
             }
             let l = itens.iter().map(|e| calcular(e, env, &c)).collect::<Res<Vec<_>>>()?;
             if q.distinto {
-                let mut k = vec![];
-                for v in &l {
-                    v.gravar(&mut k);
-                }
-                if !vistas.insert(k) {
+                if !vistas.insert(chave_de(&l, &metas)) {
                     return Ok(ControlFlow::Continue(()));
                 }
             }
@@ -1152,7 +1460,7 @@ impl<'a> Leitura<'a> {
         if agrega {
             self.agrupar(&plano, &grupo, &aggs, &mut por)?;
         } else if plano.etapas.is_empty() {
-            let sim = Self::aceita(&plano.gerais, &vec![], &self.ctx(&[]))?;
+            let sim = Self::aceita(&plano.gerais, &vec![], &self.ctx(&[], &fontes))?;
             if sim {
                 let _ = por(&vec![], &[])?;
             }
@@ -1162,12 +1470,15 @@ impl<'a> Leitura<'a> {
         if !ordem.is_empty() {
             linhas.sort_by(compara);
         }
-        Ok(Saida { colunas, linhas: linhas.into_iter().skip(pula).take(limite).map(|l| l.0).collect() })
+        drop(vistas);
+        Ok(Saida { colunas, metas, linhas: linhas.into_iter().skip(pula).take(limite).map(|l| l.0).collect() })
     }
 
     fn agrupar(&self, p: &Plano, grupo: &[Expr], aggs: &[Expr], por: &mut dyn FnMut(&Env, &[Valor]) -> Res<ControlFlow<()>>) -> Res<()> {
         let novo = || aggs.iter().map(|_| Acumula::default()).collect::<Vec<_>>();
-        let c = self.ctx(&[]);
+        let c = self.ctx(&[], &p.fontes);
+        // Com um único MIN ou MAX, as outras colunas vêm da linha desse valor, como no SQLite.
+        let extremo = matches!(aggs, [Expr::Func(f, ..)] if f == "min" || f == "max");
         let mut ordem: Vec<(Env, Vec<Acumula>)> = vec![];
         let mut onde: HashMap<Vec<u8>, usize> = HashMap::new();
         if grupo.is_empty() {
@@ -1177,7 +1488,7 @@ impl<'a> Leitura<'a> {
         let mut cada = |env: &Env| -> Res<ControlFlow<()>> {
             let mut k = vec![];
             for g in grupo {
-                calcular(g, env, &c)?.chave_id(&mut k);
+                calcular(g, env, &c)?.chave_igual(&mut k);
             }
             let i = *onde.entry(k).or_insert_with(|| {
                 ordem.push((env.clone(), novo()));
@@ -1186,12 +1497,16 @@ impl<'a> Leitura<'a> {
             if grupo.is_empty() && ordem[0].0.iter().all(Option::is_none) {
                 ordem[0].0 = env.clone();
             }
+            let mut troca = false;
             for (a, e) in ordem[i].1.iter_mut().zip(aggs) {
                 match e {
                     Expr::ContaTudo => a.n += 1,
-                    Expr::Func(f, x, d) => a.por(f, *d, calcular(&x[0], env, &c)?)?,
+                    Expr::Func(f, x, d) => troca |= a.por(f, *d, calcular(&x[0], env, &c)?)?,
                     _ => unreachable!(),
                 }
+            }
+            if extremo && troca {
+                ordem[i].0 = env.clone();
             }
             Ok(ControlFlow::Continue(()))
         };
@@ -1216,6 +1531,19 @@ impl<'a> Leitura<'a> {
 
 /// Valores indexados de uma linha.
 pub fn campos_indice(i: &Indice, vals: &[Valor]) -> Vec<Valor> {
-    i.campos.iter().map(|(c, p)| seguir(&vals[*c], p)).collect()
+    let campo = |((c, p), sem): (&(usize, Vec<Passo>), &bool)| {
+        let v = seguir(&vals[*c], p);
+        if *sem { v.sem_caixa() } else { v }
+    };
+    i.campos.iter().zip(&i.sem_caixa).map(campo).collect()
+}
+
+/// Identifica uma linha de resultado em DISTINCT e UNION.
+fn chave_de(l: &[Valor], metas: &[Meta]) -> Vec<u8> {
+    let mut k = vec![];
+    for (v, m) in l.iter().zip(metas) {
+        if m.1 { v.clone().sem_caixa() } else { v.clone() }.chave_igual(&mut k);
+    }
+    k
 }
 

@@ -2,7 +2,8 @@
 
 Uso:  python importar_sqlite.py sistema.db sistema.umbu [--arestas]
 
-Com --arestas, cada chave estrangeira simples também vira uma aresta, para
+Traz tabelas, índices, chaves estrangeiras, CHECK e COLLATE NOCASE. No fim, diz o
+que ficou diferente. Com --arestas, cada chave estrangeira simples também vira uma aresta, para
 consultar as ligações como grafo.
 """
 
@@ -49,6 +50,8 @@ def copiar(origem, destino, arestas=False, diga=print):
     u = umbu.connect(destino)
     avisos, total, ligacoes, chaves = [], 0, [], {}
     try:
+        # A ordem das tabelas pode pôr a filha antes da mãe; as ligações são conferidas no fim.
+        u.execute("PRAGMA foreign_keys = OFF")
         u.execute("BEGIN")
         tabelas = [n for (n,) in s.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' ORDER BY rowid")]
         for t in tabelas:
@@ -84,14 +87,39 @@ def copiar(origem, destino, arestas=False, diga=print):
                 defs.append(d)
             if len(pk) > 1:
                 defs.append(f"PRIMARY KEY ({', '.join(map(aspas, pk))})")
-            u.execute(f"CREATE TABLE {aspas(t)} ({', '.join(defs)})")
+            grupos = {}
+            for fk in s.execute(f"PRAGMA foreign_key_list({aspas(t)})"):
+                grupos.setdefault(fk[0], []).append(fk)
+            for g in grupos.values():
+                alvo = f" ({', '.join(aspas(c[4]) for c in g)})" if g[0][4] else ""
+                apagar = f" ON DELETE {g[0][6]}" if g[0][6] in ("CASCADE", "SET NULL") else ""
+                defs.append(f"FOREIGN KEY ({', '.join(aspas(c[3]) for c in g)}) REFERENCES {aspas(g[0][2])}{alvo}{apagar}")
+                if g[0][5] in ("CASCADE", "SET NULL", "SET DEFAULT") or g[0][6] == "SET DEFAULT":
+                    avisos.append(f"{t}: ON UPDATE {g[0][5]}, ON DELETE {g[0][6]} de {g[0][2]} não é igual no Umbu")
+                if len(g) == 1:
+                    ligacoes.append((t, g[0][3], g[0][2], g[0][4]))
+            # O comando original traz CHECK e COLLATE, que o SQLite não informa de outro jeito.
+            original = s.execute("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = ?", (t,)).fetchone()[0]
+            inteiro = False
+            if not any(converte):
+                try:
+                    u.execute(original)
+                    tipos = [c[2] for c in u.execute(f"PRAGMA table_info({aspas(t)})")]
+                    inteiro = tipos == [d.split('" ')[-1].split()[0] for d in defs[:len(cols)]]
+                except umbu.Error:
+                    pass
+                if not inteiro and u.execute(f"PRAGMA table_info({aspas(t)})").fetchone():
+                    u.execute(f"DROP TABLE {aspas(t)}")
+            if not inteiro:
+                u.execute(f"CREATE TABLE {aspas(t)} ({', '.join(defs)})")
+                for palavra in ("CHECK", "COLLATE"):
+                    if re.search(rf"\b{palavra}\b", original, re.I):
+                        avisos.append(f"{t}: {palavra} ficou de fora; confira o esquema")
 
             nomes = ", ".join(aspas(c[1]) for c in cols)
             ins = f"INSERT INTO {aspas(t)} ({nomes}) VALUES ({', '.join('?' * len(cols))})"
-            n = 0
-            for linha in s.execute(f"SELECT {nomes} FROM {aspas(t)}"):
-                u.execute(ins, [str(v) if c and v is not None else v for v, c in zip(linha, converte)])
-                n += 1
+            n = s.execute(f"SELECT count(*) FROM {aspas(t)}").fetchone()[0]
+            u.executemany(ins, ([str(v) if c and v is not None else v for v, c in zip(linha, converte)] for linha in s.execute(f"SELECT {nomes} FROM {aspas(t)}")))
             total += n
             feitos = u.execute(f"SELECT count(*) FROM {aspas(t)}").fetchone()[0]
             if feitos != n:
@@ -99,8 +127,14 @@ def copiar(origem, destino, arestas=False, diga=print):
             diga(f"  {t}: {n} linhas")
 
             for _, ix, unico, org, parcial in s.execute(f"PRAGMA index_list({aspas(t)})").fetchall():
-                if org == "pk":
+                if org == "pk" or (inteiro and org == "u"):
                     continue
+                if org == "c":
+                    try:
+                        u.execute(s.execute("SELECT sql FROM sqlite_master WHERE type = 'index' AND name = ?", (ix,)).fetchone()[0])
+                        continue
+                    except umbu.Error:
+                        pass
                 campos = [c[2] for c in s.execute(f"PRAGMA index_info({aspas(ix)})")]
                 if parcial or None in campos:
                     avisos.append(f"índice {ix}: parcial ou com expressão; ficou de fora")
@@ -108,19 +142,7 @@ def copiar(origem, destino, arestas=False, diga=print):
                 nome = ix if org == "c" else f"{t}_{'_'.join(campos)}_unico"
                 u.execute(f"CREATE {'UNIQUE ' if unico else ''}INDEX {aspas(nome)} ON {aspas(t)} ({', '.join(map(aspas, campos))})")
 
-            grupos = {}
-            for fk in s.execute(f"PRAGMA foreign_key_list({aspas(t)})"):
-                grupos.setdefault(fk[0], []).append(fk)
-            for g in grupos.values():
-                if len(g) == 1:
-                    ligacoes.append((t, g[0][3], g[0][2], g[0][4]))
-                else:
-                    avisos.append(f"{t}: chave estrangeira composta para {g[0][2]}; ficou só como colunas")
-
-        for t, coluna, alvo, campo in ligacoes:
-            if not arestas:
-                avisos.append(f"{t}.{coluna} -> {alvo}: o Umbu não confere chave estrangeira; use --arestas para criar a ligação")
-                continue
+        for t, coluna, alvo, campo in ligacoes if arestas else []:
             a, b = chaves.get(t.lower()), chaves.get(alvo.lower())
             if not a or not b or (campo and campo.lower() != b.lower()):
                 avisos.append(f"{t}.{coluna} -> {alvo}: sem chave simples nas duas pontas; não virou aresta")
@@ -143,6 +165,14 @@ def copiar(origem, destino, arestas=False, diga=print):
                 avisos.append(f"{t}.{coluna}: {soltas} linhas apontam para {alvo} inexistente")
         for tipo, nome in s.execute("SELECT type, name FROM sqlite_master WHERE type IN ('view', 'trigger')"):
             avisos.append(f"{'visão' if tipo == 'view' else 'gatilho'} {nome}: ficou de fora")
+        soltas = {}
+        for t, _, alvo, _ in u.execute("PRAGMA foreign_key_check"):
+            soltas[t, alvo] = soltas.get((t, alvo), 0) + 1
+        for (t, alvo), n in soltas.items():
+            avisos.append(f"{t} -> {alvo}: {n} linhas sem correspondente; corrija antes de mudá-las")
+        versao = s.execute("PRAGMA user_version").fetchone()[0]
+        if versao:
+            u.execute(f"PRAGMA user_version = {versao}")
         u.commit()
     except BaseException:
         u.close()
