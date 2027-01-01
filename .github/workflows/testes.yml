@@ -2,18 +2,39 @@ name: testes
 on:
   push:
   pull_request:
+  schedule:
+    - cron: "17 11 * * 1" # falha nova em dependência aparece mesmo sem mudança no código
+
+permissions:
+  contents: read
+
+# As ações são fixadas pelo commit, para uma versão trocada não entrar sem revisão.
 jobs:
   cortes:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - run: rustup toolchain install stable --profile minimal --target riscv32imc-unknown-none-elf && rustup default stable
-      - run: cargo test --release
+      - run: cargo test --release --locked
       - run: ./tamanho/medir.sh
-      - run: cargo build --release -p umbu && UMBU_DLL=$PWD/target/release/libumbu.so python3 python/testes.py target/release/umbu
+      - run: cargo build --release --locked -p umbu && UMBU_DLL=$PWD/target/release/libumbu.so python3 python/testes.py target/release/umbu
+
+  dependencias:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo install cargo-audit --locked
+      - run: cargo audit
 
   windows:
     runs-on: windows-latest
+    permissions:
+      contents: read
+      id-token: write # para assinar a prova de origem
+      attestations: write
     env:
       # Inclui a biblioteca C no programa, para rodar sem instalar o Visual C++.
       RUSTFLAGS: -C target-feature=+crt-static
@@ -21,14 +42,28 @@ jobs:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
       - run: rustup toolchain install stable --profile minimal && rustup default stable
-      - run: cargo test --release -p umbu
-      - run: cargo build --release -p umbu
+      - run: cargo test --release --locked -p umbu
+      - run: cargo build --release --locked -p umbu
       - name: monta o pacote
         run: |
-          mkdir -p saida/umbu-windows-x64
-          cp target/release/umbu.exe target/release/umbu.dll umbu/umbu.h python/*.py pacote/* docs/guia.md LICENSE-MIT LICENSE-APACHE saida/umbu-windows-x64/
+          p=saida/umbu-windows-x64
+          mkdir -p $p
+          cp target/release/umbu.exe target/release/umbu.dll umbu/umbu.h $p/
+          cp python/umbu.py python/importar_sqlite.py python/testes.py python/comparar.py $p/
+          cp pacote/* docs/guia.md CHANGELOG.md SECURITY.md LICENSE-MIT LICENSE-APACHE $p/
+          python -X utf8 python/montar_wheel.py target/release/umbu.dll win_amd64 $p
+      - name: confere os dados de versão
+        shell: pwsh
+        run: |
+          $v = (Select-String -Path umbu/Cargo.toml -Pattern '^version = "(.+)"').Matches[0].Groups[1].Value
+          foreach ($a in "umbu.exe", "umbu.dll") {
+            $i = (Get-Item "saida/umbu-windows-x64/$a").VersionInfo
+            "$a $($i.ProductName) $($i.ProductVersion)"
+            if ($i.ProductName -ne "Umbu" -or -not $i.ProductVersion.StartsWith($v)) { throw "$a sem dados de versão" }
+          }
       - name: testa o pacote como ele sai
         run: |
           cd saida/umbu-windows-x64
@@ -37,7 +72,23 @@ jobs:
           python -X utf8 exemplo.py
           python comparar.py
           rm -rf exemplo.umbu __pycache__
-      - uses: actions/upload-artifact@v4
+      - name: testa a instalação por pip
+        run: |
+          w=$PWD/saida/umbu-windows-x64
+          python -m venv $RUNNER_TEMP/v && $RUNNER_TEMP/v/Scripts/python -m pip install --no-index $w/umbu-*.whl
+          cd $RUNNER_TEMP
+          ./v/Scripts/python -c "import umbu; d = umbu.connect('x.umbu', password='s'); d.execute('CREATE TABLE t (x INT)'); d.close(); print(umbu.version, umbu.__file__)"
+      - name: soma de conferência
+        run: cd saida/umbu-windows-x64 && sha256sum * > SHA256SUMS && cat SHA256SUMS
+      - name: prova de origem
+        if: github.event_name == 'push'
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4
+        with:
+          subject-path: |
+            saida/umbu-windows-x64/umbu.exe
+            saida/umbu-windows-x64/umbu.dll
+            saida/umbu-windows-x64/*.whl
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: umbu-windows-x64
           path: saida

@@ -23,3 +23,6 @@ getrandom = "0.4"
 rpassword = "8.0.0"
 serde_json = { version = "1", features = ["preserve_order"] }
 zeroize = "1"
+
+[build-dependencies]
+winresource = { version = "0.1", default-features = false }

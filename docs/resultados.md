@@ -49,16 +49,20 @@ cargo run --release --example repetir -- 0 10      # não abre
 cargo run --release --example repetir -- 1537 10   # não abre
 ```
 
-## Motor de arquivo do Umbu 0.1
+## Motor de arquivo do Umbu 0.2
 
 É o motor usado no computador. A mídia simulada guarda gravações em cache, grava fora de ordem e pode
 estragar um bloco inteiro no corte. As duas últimas linhas precisam falhar.
 
 | Motor | Mídia | Cortes | Casos com defeito | Defeitos |
 | --- | --- | ---: | ---: | --- |
-| umbu | disco | 92309 | 0 de 12226 | nenhum |
-| umbu sabotado: sem sincronizar | disco | 11206 | 11086 de 11110 | Perda: 7761, NaoAbre: 3325 |
-| umbu | disco que mente | 3241 | 3178 de 3226 | Perda: 2322, NaoAbre: 856 |
+| umbu | disco | 92325 | 0 de 12226 | nenhum |
+| umbu com senha | disco | 92323 | 0 de 12226 | nenhum |
+| umbu sabotado: sem sincronizar | disco | 11200 | 11086 de 11110 | Perda: 7739, NaoAbre: 3347 |
+| umbu | disco que mente | 3241 | 3178 de 3226 | Perda: 2317, NaoAbre: 861 |
+
+Além dos cortes, 40 mil arquivos foram adulterados de propósito, com as somas de conferência refeitas
+(`umbu/tests/seguranca.rs`). Nenhum derrubou nem prendeu o programa.
 
 Um disco que confirma a gravação antes de fazê-la pode perder dados ou danificar o arquivo. Isso vale para qualquer banco.
 
