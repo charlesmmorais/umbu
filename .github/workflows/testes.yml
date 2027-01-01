@@ -10,3 +10,34 @@ jobs:
       - run: rustup toolchain install stable --profile minimal --target riscv32imc-unknown-none-elf && rustup default stable
       - run: cargo test --release
       - run: ./tamanho/medir.sh
+      - run: cargo build --release -p umbu && UMBU_DLL=$PWD/target/release/libumbu.so python3 python/testes.py target/release/umbu
+
+  windows:
+    runs-on: windows-latest
+    env:
+      # Inclui a biblioteca C no programa, para rodar sem instalar o Visual C++.
+      RUSTFLAGS: -C target-feature=+crt-static
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup toolchain install stable --profile minimal && rustup default stable
+      - run: cargo test --release -p umbu
+      - run: cargo build --release -p umbu
+      - name: monta o pacote
+        run: |
+          mkdir -p saida/umbu-windows-x64
+          cp target/release/umbu.exe target/release/umbu.dll umbu/umbu.h python/*.py pacote/* docs/guia.md LICENSE-MIT LICENSE-APACHE saida/umbu-windows-x64/
+      - name: testa o pacote como ele sai
+        run: |
+          cd saida/umbu-windows-x64
+          python testes.py umbu.exe
+          ./umbu.exe exemplo.umbu ".ler exemplo.sql"
+          python -X utf8 exemplo.py
+          python comparar.py
+          rm -rf exemplo.umbu __pycache__
+      - uses: actions/upload-artifact@v4
+        with:
+          name: umbu-windows-x64
+          path: saida

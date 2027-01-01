@@ -1,5 +1,5 @@
 [workspace]
-members = ["sim"]
+members = ["sim", "umbu"]
 exclude = ["tamanho", "terceiros"]
 resolver = "2"
 

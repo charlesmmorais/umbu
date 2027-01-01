@@ -106,6 +106,11 @@ impl Midia {
         Ok(self.corte == Some(self.ops))
     }
 
+    /// Até onde há algo gravado, para simular o tamanho de um arquivo.
+    pub fn ocupado(&self) -> usize {
+        self.vista.iter().rposition(|b| *b != 0xFF).map_or(0, |i| i + 1)
+    }
+
     pub fn ler(&mut self, pos: usize, buf: &mut [u8]) -> Result<(), SemEnergia> {
         self.acesso()?;
         buf.copy_from_slice(&self.vista[pos..pos + buf.len()]);

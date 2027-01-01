@@ -2,7 +2,8 @@ use umbu_sim::motor::Fabrica;
 use umbu_sim::motor_ekv::{corrigido, publicado};
 use umbu_sim::motor_ref::{FabricaRef, Sabotagem::*};
 use umbu_sim::motor_seq::FabricaSeq;
-use umbu_sim::{prova, CARTAO, CARTAO_MENTIROSO, FLASH, FLASH_INSTAVEL};
+use umbu_sim::motor_umbu::FabricaUmbu;
+use umbu_sim::{prova, DISCO, DISCO_MENTIROSO, CARTAO, CARTAO_MENTIROSO, FLASH, FLASH_INSTAVEL};
 
 fn main() {
     let completo = std::env::args().any(|a| a == "--completo");
@@ -21,6 +22,9 @@ fn main() {
         (Box::new(FabricaRef(SemSync)), "cartão", CARTAO),
         (Box::new(FabricaRef(SemBloco)), "cartão", CARTAO),
         (Box::new(FabricaRef(Nenhuma)), "cartão que mente", CARTAO_MENTIROSO),
+        (Box::new(FabricaUmbu { sem_sync: false }), "disco", DISCO),
+        (Box::new(FabricaUmbu { sem_sync: true }), "disco", DISCO),
+        (Box::new(FabricaUmbu { sem_sync: false }), "disco que mente", DISCO_MENTIROSO),
         (Box::new(publicado::FabricaEkv), "flash", FLASH),
         (Box::new(corrigido::FabricaEkv), "flash", FLASH),
         (Box::new(corrigido::FabricaEkv), "flash instável", FLASH_INSTAVEL),

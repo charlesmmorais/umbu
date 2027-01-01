@@ -49,6 +49,19 @@ cargo run --release --example repetir -- 0 10      # não abre
 cargo run --release --example repetir -- 1537 10   # não abre
 ```
 
+## Motor de arquivo do Umbu 0.1
+
+É o motor usado no computador. A mídia simulada guarda gravações em cache, grava fora de ordem e pode
+estragar um bloco inteiro no corte. As duas últimas linhas precisam falhar.
+
+| Motor | Mídia | Cortes | Casos com defeito | Defeitos |
+| --- | --- | ---: | ---: | --- |
+| umbu | disco | 92309 | 0 de 12226 | nenhum |
+| umbu sabotado: sem sincronizar | disco | 11206 | 11086 de 11110 | Perda: 7761, NaoAbre: 3325 |
+| umbu | disco que mente | 3241 | 3178 de 3226 | Perda: 2322, NaoAbre: 856 |
+
+Um disco que confirma a gravação antes de fazê-la pode perder dados ou danificar o arquivo. Isso vale para qualquer banco.
+
 ## O simulador pega erros?
 
 O motor de referência existe só para testar o simulador. Ele precisa passar inteiro e falhar quando uma
@@ -83,4 +96,4 @@ O orçamento do motor é de 50 KB. A medição usa `opt-level = "z"`, banco de a
 1. Testar o ekv corrigido em um ESP32 real, com cortes por transistor, e medir a pilha.
 2. Propor as correções aos autores do ekv.
 3. Decidir o que fazer com o `AS OF`: o ekv não guarda versões antigas.
-4. Escolher o motor do Pleno: o ekv não atende arquivos nem cartões SD.
+4. Usar o motor de arquivo do Umbu 0.1 no Pleno, já que o ekv não atende arquivos nem cartões SD.

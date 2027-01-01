@@ -12,3 +12,4 @@ ekv_corrigido = { package = "ekv", path = "../terceiros/ekv-corrigido", features
 embassy-sync = "0.6"
 sequential-storage = "=8.0.2"
 embedded-storage-async = "0.4"
+umbu = { path = "../umbu" }

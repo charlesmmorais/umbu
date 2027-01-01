@@ -2,11 +2,30 @@
 
 Banco de dados embarcado com SQL, documentos e grafos em um só motor, do ESP32 ao desktop.
 
-**Situação:** projeto em fase inicial. Ainda não há banco para usar. O que existe é o simulador
-que vai julgar o motor de armazenamento.
+**Situação:** versão 0.1, de teste, para computador. Já dá para criar bancos, consultar e usar de outros
+programas. O formato do arquivo ainda pode mudar. No ESP32 só há medições e simulação, sem versão utilizável.
 
+- [Guia de uso](docs/guia.md)
 - [Visão e arquitetura](docs/visao.md)
 - [Resultados dos cortes de energia](docs/resultados.md)
+
+## Usar
+
+O pacote para Windows sai em cada execução da verificação automática, na aba Actions, com o nome
+`umbu-windows-x64`. Para compilar: `cargo build --release -p umbu`.
+
+```sql
+SELECT s.nome, s.config.limite, m.nome
+FROM (s:sensor)-[:alimenta]->(m:motor)
+WHERE s.config.ativo = true
+AS OF COMMIT 42;
+```
+
+### O que difere do documento de visão
+
+- As consultas são interpretadas direto; o bytecode para o ESP32 ainda não existe.
+- Cada commit é um registro único, com uma verificação que cobre tudo. O documento previa duas cópias do registro.
+- O arquivo não troca de formato com o ekv, que é o candidato para o ESP32.
 
 ## O simulador
 
@@ -36,6 +55,9 @@ A medição de tamanho precisa de `rustup target add riscv32imc-unknown-none-elf
 
 | Pasta | Conteúdo |
 | --- | --- |
+| `umbu/` | O banco: motor de arquivo, linguagem, terminal e DLL |
+| `python/` | Módulo Python, importador de SQLite e testes |
+| `pacote/` | Exemplos que vão no pacote para Windows |
 | `sim/` | Mídia simulada, adaptadores dos motores e as provas |
 | `tamanho/` | Programa mínimo para medir cada motor em ESP32-C3 |
 | `terceiros/` | Cópia do ekv com correções e a diferença para o original |

@@ -1,0 +1,19 @@
+UMBU 0.1 - versão de teste para Windows de 64 bits
+
+1. Extraia a pasta inteira.
+2. Abra um terminal nela e rode:
+
+     umbu exemplo.umbu ".ler exemplo.sql"
+     umbu exemplo.umbu
+
+3. Em Python (64 bits):
+
+     python exemplo.py
+     python importar_sqlite.py seu_sistema.db copia.umbu --arestas
+
+O guia completo está em guia.md.
+
+O formato do arquivo ainda pode mudar. Teste com cópias dos seus dados.
+
+Os programas não têm assinatura digital. Se o Windows mostrar o aviso do
+SmartScreen, é por isso.

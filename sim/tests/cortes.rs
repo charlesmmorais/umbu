@@ -3,8 +3,9 @@ use umbu_sim::motor::Fabrica;
 use umbu_sim::motor_ekv::{corrigido, publicado};
 use umbu_sim::motor_ref::{FabricaRef, Sabotagem::*};
 use umbu_sim::motor_seq::FabricaSeq;
+use umbu_sim::motor_umbu::FabricaUmbu;
 use umbu_sim::prova::{aleatoria, exaustiva, um_aleatorio, Defeito};
-use umbu_sim::{midia::Config, CARTAO, CARTAO_MENTIROSO, FLASH, FLASH_INSTAVEL};
+use umbu_sim::{midia::Config, DISCO, CARTAO, CARTAO_MENTIROSO, FLASH, FLASH_INSTAVEL};
 
 fn aprova(f: &dyn Fabrica, cfg: Config) {
     for r in [exaustiva(f, cfg, 1, 25, 1), aleatoria(f, cfg, 2, 150, 8)] {
@@ -54,4 +55,10 @@ fn ekv_publicado_falha_e_corrigido_nao() {
         let (_, depois) = um_aleatorio(&corrigido::FabricaEkv, FLASH, 2, caso, 10);
         assert_eq!(depois, None);
     }
+}
+
+#[test]
+fn motor_de_arquivo_resiste() {
+    aprova(&FabricaUmbu { sem_sync: false }, DISCO);
+    reprova(&FabricaUmbu { sem_sync: true }, DISCO);
 }

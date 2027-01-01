@@ -1,0 +1,19 @@
+[package]
+name = "umbu"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Banco de dados embarcado com SQL, documentos e grafos"
+publish = false
+
+[lib]
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "umbu"
+path = "src/main.rs"
+doc = false
+
+[dependencies]
+crc32fast = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
