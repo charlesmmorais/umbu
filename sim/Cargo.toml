@@ -1,0 +1,14 @@
+[package]
+name = "umbu-sim"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+description = "Simulador de queda de energia para motores de armazenamento embarcados"
+publish = false
+
+[dependencies]
+ekv = { version = "=1.0.0", features = ["crc", "max-page-count-64"] }
+ekv_corrigido = { package = "ekv", path = "../terceiros/ekv-corrigido", features = ["crc", "max-page-count-64"] }
+embassy-sync = "0.6"
+sequential-storage = "=8.0.2"
+embedded-storage-async = "0.4"

@@ -1,0 +1,174 @@
+--- a/src/alloc.rs
++++ b/src/alloc.rs
+@@ -13,6 +13,8 @@
+ pub struct Allocator {
+     page_count: usize,
+     pages: [u8; (MAX_PAGE_COUNT + 7) / 8],
++    /// Umbu: páginas liberadas pela transação em curso. O último commit ainda as usa.
++    recem_livres: [u8; (MAX_PAGE_COUNT + 7) / 8],
+     used: usize,
+     next_page_id: usize,
+ }
+@@ -22,6 +24,7 @@
+         Self {
+             page_count: 0,
+             pages: [0u8; (MAX_PAGE_COUNT + 7) / 8],
++            recem_livres: [0u8; (MAX_PAGE_COUNT + 7) / 8],
+             used: 0,
+             next_page_id: 0,
+         }
+@@ -47,12 +50,35 @@
+         self.next_page_id = random_seed as usize % page_count;
+         self.used = 0;
+         self.pages.fill(0x00);
++        self.recem_livres.fill(0x00);
+     }
+ 
+     pub fn allocate(&mut self) -> PageID {
+         unwrap!(self.try_allocate())
+     }
+ 
++    /// Umbu: chamado no início de cada transação.
++    pub fn esquecer_recem_livres(&mut self) {
++        self.recem_livres.fill(0x00);
++    }
++
++    /// Umbu: página para metadados novos. Evita as que o último commit ainda usa,
++    /// porque apagá-las antes de o novo commit valer perderia o banco em um corte.
++    /// Sem outra opção, usa qualquer página livre, como no original.
++    pub fn allocate_meta(&mut self) -> PageID {
++        for k in 0..self.page_count {
++            let p = (self.next_page_id + k) % self.page_count;
++            let recente = (self.recem_livres[p / 8] >> (p % 8)) & 1 == 1;
++            if self.get_bit(p) == PageState::Free && !recente {
++                self.set_bit(p, PageState::Used);
++                self.used += 1;
++                self.next_page_id = (p + 1) % self.page_count;
++                return unwrap!(PageID::from_raw(p as RawPageID));
++            }
++        }
++        self.allocate()
++    }
++
+     pub fn try_allocate(&mut self) -> Option<PageID> {
+         if self.page_count == 0 {
+             return None;
+@@ -96,6 +122,7 @@
+         }
+ 
+         self.set_bit(page_id.index(), PageState::Free);
++        self.recem_livres[page_id.index() / 8] |= 1 << (page_id.index() % 8);
+         self.used -= 1;
+         Ok(())
+     }
+--- a/src/file.rs
++++ b/src/file.rs
+@@ -368,6 +368,7 @@
+ 
+     pub fn transaction(&mut self) -> Transaction<'_, F> {
+         assert!(!self.dirty);
++        self.alloc.esquecer_recem_livres();
+         Transaction { m: self }
+     }
+ 
+@@ -692,7 +693,7 @@
+             Err(WriteError::Full) => {
+                 // Existing meta page was full. Write a new one.
+ 
+-                let page_id = self.m.alloc.allocate();
++                let page_id = self.m.alloc.allocate_meta();
+                 trace!("meta: allocated page {:?}", page_id);
+                 let mut w = self.m.write_page(page_id).await;
+                 for file_id in 0..FILE_COUNT as FileID {
+@@ -708,8 +709,10 @@
+                     page_count: self.m.page_count() as _,
+                     seq: self.m.meta_seq,
+                 };
+-                w.write_header(&mut self.m.flash, h).await.map_err(Error::Flash)?;
++                // Umbu: conteúdo antes do cabeçalho. O cabeçalho torna a página válida;
++                // na ordem original, um corte entre os dois perdia o banco.
+                 w.commit(&mut self.m.flash).await?;
++                w.write_header(&mut self.m.flash, h).await.map_err(Error::Flash)?;
+ 
+                 // free the old one.
+                 self.m.free_page(self.m.meta_page_id)?;
+--- a/src/page.rs
++++ b/src/page.rs
+@@ -114,6 +114,10 @@
+ struct ChunkIter {
+     page_id: PageID,
+ 
++    /// Umbu: página de metadados. Nela, um bloco inválido é o fim da página (gravação
++    /// interrompida), porque nada confirmado pode vir depois dele.
++    meta: bool,
++
+     /// true if we've reached the end of the page.
+     at_end: bool,
+     /// sum of lengths of all previous chunks (not counting current one)
+@@ -128,6 +132,29 @@
+ }
+ 
+ impl ChunkIter {
++    /// Umbu: confere tamanho e CRC do bloco sem carregá-lo inteiro na RAM.
++    #[cfg(feature = "crc")]
++    async fn chunk_ok<F: Flash>(&self, flash: &mut F, h: &ChunkHeader) -> Result<bool, Error<F::Error>> {
++        let start = self.chunk_offset + ChunkHeader::SIZE;
++        let len = h.len as usize;
++        if len > MAX_CHUNK_SIZE || start + align_up(len) > PAGE_SIZE {
++            return Ok(false);
++        }
++        let mut crc = Crc32::new();
++        let mut buf = [0u8; 32];
++        let mut pos = 0;
++        while pos < len {
++            let n = (len - pos).min(buf.len());
++            flash
++                .read(self.page_id, start + pos, &mut buf[..align_up(n)])
++                .await
++                .map_err(Error::Flash)?;
++            crc.update(&buf[..n]);
++            pos += n;
++        }
++        Ok(crc.finish() == h.crc)
++    }
++
+     async fn next_chunk<F: Flash>(&mut self, flash: &mut F) -> Result<bool, Error<F::Error>> {
+         self.chunk_offset += ChunkHeader::SIZE + align_up(self.chunk_len);
+         self.open_chunk(flash).await
+@@ -152,6 +179,12 @@
+             return Ok(false);
+         }
+ 
++        #[cfg(feature = "crc")]
++        if self.meta && !self.chunk_ok(flash, &header).await? {
++            self.at_end = true;
++            return Ok(false);
++        }
++
+         if header.len as usize > MAX_CHUNK_SIZE {
+             corrupted!();
+         }
+@@ -196,6 +229,7 @@
+         PageReader {
+             ch: ChunkIter {
+                 page_id: PageID::zero(),
++                meta: false,
+                 prev_chunks_len: 0,
+                 at_end: false,
+                 chunk_offset: 0,
+@@ -230,6 +264,7 @@
+         let header = read_header(flash, page_id).await?;
+ 
+         self.ch.page_id = page_id;
++        self.ch.meta = H::MAGIC == crate::file::MetaHeader::MAGIC;
+         self.ch.prev_chunks_len = 0;
+         self.ch.at_end = false;
+         self.ch.chunk_offset = PageHeader::SIZE + size_of::<H>();
+@@ -384,6 +419,7 @@
+ 
+         let mut r = ChunkIter {
+             page_id,
++            meta: H::MAGIC == crate::file::MetaHeader::MAGIC,
+             prev_chunks_len: 0,
+             at_end: false,
+             chunk_offset: PageHeader::SIZE + size_of::<H>(),

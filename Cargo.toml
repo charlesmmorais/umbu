@@ -1,0 +1,8 @@
+[workspace]
+members = ["sim"]
+exclude = ["tamanho", "terceiros"]
+resolver = "2"
+
+[profile.release]
+debug-assertions = true
+overflow-checks = true

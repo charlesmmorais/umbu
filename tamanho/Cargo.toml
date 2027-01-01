@@ -1,0 +1,23 @@
+[package]
+name = "tamanho"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[features]
+ekv = ["dep:ekv", "dep:embassy-sync"]
+seq = ["dep:sequential-storage", "dep:embedded-storage-async"]
+
+[dependencies]
+ekv = { path = "../terceiros/ekv-corrigido", default-features = false, features = ["crc", "max-page-count-256", "max-value-size-256", "max-chunk-size-256"], optional = true }
+embassy-sync = { version = "0.6", optional = true }
+sequential-storage = { version = "=8.0.2", optional = true }
+embedded-storage-async = { version = "0.4", optional = true }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+
+[workspace]
